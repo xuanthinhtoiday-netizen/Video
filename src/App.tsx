@@ -1,0 +1,949 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  X,
+  AlertCircle,
+  Loader2,
+  ArrowUpRight,
+  Link2,
+  Sparkles,
+  Layers,
+  Film,
+  LayoutGrid,
+  MonitorPlay,
+} from 'lucide-react';
+import {
+  ASPECT_RATIO_OPTIONS,
+  DEFAULT_CONFIG,
+  type AspectRatio,
+  type GenerationMode,
+  type MuseApiConfig,
+  type ReferenceImage,
+  type VideoJob,
+} from './types/muse';
+import {
+  createVideoGeneration,
+  listRemoteVideos,
+  pollVideoStatus,
+  prepareReferenceImage,
+} from './services/museApi';
+import { ApiSettingsModal } from './components/ApiSettingsModal';
+import { ImageUploader } from './components/ImageUploader';
+import { VideoPreview } from './components/VideoPreview';
+import { JobHistory } from './components/JobHistory';
+import { BatchGridView } from './components/BatchGridView';
+
+const STORAGE_CONFIG_KEY = 'muse_studio_api_config_v1';
+const STORAGE_JOBS_KEY = 'muse_studio_jobs_v1';
+
+function loadSavedConfig(): MuseApiConfig {
+  try {
+    const raw = localStorage.getItem(STORAGE_CONFIG_KEY);
+    if (!raw) return DEFAULT_CONFIG;
+    return { ...DEFAULT_CONFIG, ...JSON.parse(raw) };
+  } catch {
+    return DEFAULT_CONFIG;
+  }
+}
+
+function loadSavedJobs(): VideoJob[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_JOBS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+export function App() {
+  const [config, setConfig] = useState<MuseApiConfig>(loadSavedConfig);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+
+  const [generationMode, setGenerationMode] = useState<GenerationMode>('batch');
+  const [concurrency, setConcurrency] = useState<number>(3);
+  const [viewMode, setViewMode] = useState<'stage' | 'grid'>('stage');
+
+  const [images, setImages] = useState<ReferenceImage[]>([]);
+  const [prompt, setPrompt] = useState('');
+  const [ratio, setRatio] = useState<AspectRatio>('16:9');
+  const [duration, setDuration] = useState<number>(8);
+  const [previousVideoId, setPreviousVideoId] = useState<string>('');
+
+  const [jobs, setJobs] = useState<VideoJob[]>(loadSavedJobs);
+  const [selectedJobId, setSelectedJobId] = useState<string | null>(() => {
+    const saved = loadSavedJobs();
+    return saved[0]?.id ?? null;
+  });
+
+  const [submitting, setSubmitting] = useState(false);
+  const [syncing, setSyncing] = useState(false);
+  const [errorBanner, setErrorBanner] = useState<string | null>(null);
+
+  const promptRef = useRef<HTMLTextAreaElement>(null);
+  const jobsRef = useRef<VideoJob[]>(jobs);
+  jobsRef.current = jobs;
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_CONFIG_KEY, JSON.stringify(config));
+    } catch {
+      // ignore
+    }
+  }, [config]);
+
+  useEffect(() => {
+    try {
+      const toSave = jobs.slice(0, 60).map((j) => ({
+        ...j,
+        referenceThumbnails: j.referenceThumbnails.filter((u) => !u.startsWith('blob:')),
+      }));
+      localStorage.setItem(STORAGE_JOBS_KEY, JSON.stringify(toSave));
+    } catch {
+      // ignore
+    }
+  }, [jobs]);
+
+  const selectedJob = jobs.find((j) => j.id === selectedJobId) ?? jobs[0] ?? null;
+
+  const refreshSingleJob = useCallback(
+    async (jobId: string) => {
+      const target = jobsRef.current.find((j) => j.id === jobId);
+      if (!target || target.status === 'uploading') return;
+
+      try {
+        const res = await pollVideoStatus(target, config);
+        setJobs((prev) =>
+          prev.map((j) =>
+            j.id === jobId
+              ? {
+                  ...j,
+                  status: res.status,
+                  progress: res.progress ?? j.progress,
+                  videoUrl: res.videoUrl ?? j.videoUrl,
+                  error: res.error,
+                  demoVideoUrl: res.demoVideoUrl ?? j.demoVideoUrl,
+                  rawResponse: res.raw,
+                  updatedAt: Date.now(),
+                }
+              : j
+          )
+        );
+      } catch (err) {
+        console.warn('Poll error for', jobId, err);
+      }
+    },
+    [config]
+  );
+
+  // Parallel polling loop for all queued / in_progress jobs
+  const activeCount = jobs.filter(
+    (j) => j.status === 'queued' || j.status === 'in_progress'
+  ).length;
+
+  useEffect(() => {
+    if (activeCount === 0) return;
+    const intervalMs = config.demoMode ? 2200 : 8000;
+
+    const timer = setInterval(() => {
+      const activeIds = jobsRef.current
+        .filter((j) => j.status === 'queued' || j.status === 'in_progress')
+        .map((j) => j.id);
+      if (activeIds.length > 0) {
+        Promise.allSettled(activeIds.map((id) => refreshSingleJob(id)));
+      }
+    }, intervalMs);
+
+    return () => clearInterval(timer);
+  }, [activeCount > 0, config.demoMode, refreshSingleJob]);
+
+  const handleAddFiles = (fileList: FileList | File[]) => {
+    const incoming = Array.from(fileList).filter((f) => f.type.startsWith('image/'));
+    if (incoming.length === 0) return;
+
+    setImages((prev) => {
+      const slots = Math.max(0, 20 - prev.length);
+      const sliced = incoming.slice(0, slots);
+      const nextItems: ReferenceImage[] = sliced.map((file) => ({
+        id: `img_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        source: 'file',
+        name: file.name,
+        previewUrl: URL.createObjectURL(file),
+        file,
+        uploadStatus: 'idle',
+      }));
+      return [...prev, ...nextItems];
+    });
+  };
+
+  const handleAddUrl = (url: string) => {
+    setImages((prev) => {
+      if (prev.length >= 20) return prev;
+      let name = 'URL Image';
+      try {
+        const u = new URL(url);
+        name = u.pathname.split('/').pop() || u.hostname;
+      } catch {
+        // default
+      }
+      return [
+        ...prev,
+        {
+          id: `url_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+          source: 'url',
+          name,
+          previewUrl: url,
+          externalUrl: url,
+          uploadStatus: 'uploaded',
+        },
+      ];
+    });
+  };
+
+  const handleRemoveImage = (id: string) => {
+    setImages((prev) => {
+      const target = prev.find((i) => i.id === id);
+      if (target?.previewUrl.startsWith('blob:')) {
+        URL.revokeObjectURL(target.previewUrl);
+      }
+      return prev.filter((i) => i.id !== id);
+    });
+  };
+
+  const handleUpdateCustomPrompt = (id: string, customPrompt: string) => {
+    setImages((prev) => prev.map((img) => (img.id === id ? { ...img, customPrompt } : img)));
+  };
+
+  const handleInsertTag = (tag: string) => {
+    const el = promptRef.current;
+    if (!el) {
+      setPrompt((p) => (p ? `${p} ${tag} ` : `${tag} `));
+      return;
+    }
+    const start = el.selectionStart ?? prompt.length;
+    const end = el.selectionEnd ?? prompt.length;
+    const before = prompt.slice(0, start);
+    const after = prompt.slice(end);
+    const spacerBefore = before.length > 0 && !/\s$/.test(before) ? ' ' : '';
+    const spacerAfter = after.length > 0 && !/^\s/.test(after) ? ' ' : ' ';
+    const next = `${before}${spacerBefore}${tag}${spacerAfter}${after}`;
+    setPrompt(next);
+    requestAnimationFrame(() => {
+      el.focus();
+      const pos = start + spacerBefore.length + tag.length + spacerAfter.length;
+      el.setSelectionRange(pos, pos);
+    });
+  };
+
+  /**
+   * Batch multi-threaded generation: 1 image = 1 independent video job,
+   * executed concurrently up to `concurrency` workers.
+   */
+  const runBatchGeneration = async () => {
+    if (images.length === 0) {
+      setErrorBanner('Chế độ Đa luồng cần ít nhất 1 ảnh. Vui lòng tải ảnh lên trước.');
+      return;
+    }
+
+    const basePrompt = prompt.trim();
+    const missingPrompt = images.some((img) => !(img.customPrompt?.trim() || basePrompt));
+    if (missingPrompt) {
+      setErrorBanner('Vui lòng nhập Prompt chung (hoặc nhập prompt riêng cho từng ảnh).');
+      promptRef.current?.focus();
+      return;
+    }
+
+    setSubmitting(true);
+    setViewMode('grid');
+
+    const batchId = `batch_${Date.now().toString(36)}`;
+    const snapshotImages = [...images];
+    const now = Date.now();
+
+    const placeholders: VideoJob[] = snapshotImages.map((img, i) => ({
+      id: `local_${now}_${i}`,
+      prompt: (img.customPrompt?.trim() || basePrompt).replace(/@Image\d+/g, '@Image1'),
+      model: config.model || DEFAULT_CONFIG.model,
+      duration,
+      ratio,
+      status: 'uploading',
+      createdAt: now + i,
+      updatedAt: now + i,
+      referenceThumbnails: [img.previewUrl],
+      sourceImageName: img.name,
+      batchId,
+      isDemo: config.demoMode,
+    }));
+
+    setJobs((prev) => [...placeholders, ...prev]);
+    setSelectedJobId(placeholders[0].id);
+
+    const maxWorkers = Math.min(concurrency, snapshotImages.length);
+    let cursor = 0;
+
+    const worker = async () => {
+      while (cursor < snapshotImages.length) {
+        const idx = cursor++;
+        const img = snapshotImages[idx];
+        const tempId = placeholders[idx].id;
+        const jobPrompt = placeholders[idx].prompt;
+
+        try {
+          setImages((prev) =>
+            prev.map((it) =>
+              it.id === img.id ? { ...it, uploadStatus: 'uploading', uploadError: undefined } : it
+            )
+          );
+
+          let refItem: { file_id?: string; image_url?: string };
+          if (img.source === 'url' && img.externalUrl) {
+            refItem = { image_url: img.externalUrl };
+          } else if (img.file) {
+            const prepared = await prepareReferenceImage(img.file, config);
+            refItem = prepared.file_id
+              ? { file_id: prepared.file_id }
+              : { image_url: prepared.image_url };
+          } else {
+            throw new Error('Không tìm thấy dữ liệu ảnh.');
+          }
+
+          setImages((prev) =>
+            prev.map((it) =>
+              it.id === img.id
+                ? { ...it, uploadedFileId: refItem.file_id, uploadStatus: 'uploaded' }
+                : it
+            )
+          );
+
+          const created = await createVideoGeneration(
+            {
+              model: config.model || DEFAULT_CONFIG.model,
+              prompt: jobPrompt,
+              duration,
+              ratio,
+              referenceImages: [refItem],
+            },
+            config
+          );
+
+          setJobs((prev) =>
+            prev.map((j) =>
+              j.id === tempId
+                ? {
+                    ...j,
+                    id: created.id,
+                    status: created.status,
+                    videoUrl: created.videoUrl,
+                    statusPath: created.statusPath,
+                    rawResponse: created.raw,
+                    updatedAt: Date.now(),
+                  }
+                : j
+            )
+          );
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          setImages((prev) =>
+            prev.map((it) =>
+              it.id === img.id ? { ...it, uploadStatus: 'error', uploadError: message } : it
+            )
+          );
+          setJobs((prev) =>
+            prev.map((j) =>
+              j.id === tempId
+                ? {
+                    ...j,
+                    status: 'failed',
+                    error: message,
+                    updatedAt: Date.now(),
+                  }
+                : j
+            )
+          );
+        }
+      }
+    };
+
+    try {
+      await Promise.all(Array.from({ length: maxWorkers }, () => worker()));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  /**
+   * Single video generation (merges all uploaded images as references).
+   */
+  const runSingleGeneration = async () => {
+    const trimmedPrompt = prompt.trim();
+    if (!trimmedPrompt) {
+      setErrorBanner('Vui lòng nhập prompt mô tả cảnh quay.');
+      promptRef.current?.focus();
+      return;
+    }
+
+    setSubmitting(true);
+    setViewMode('stage');
+    const tempJobId = `local_${Date.now()}`;
+    const thumbs = images.map((i) => i.previewUrl);
+
+    const placeholderJob: VideoJob = {
+      id: tempJobId,
+      prompt: trimmedPrompt,
+      model: config.model || DEFAULT_CONFIG.model,
+      duration,
+      ratio,
+      status: images.some((i) => i.source === 'file' && !i.uploadedFileId) ? 'uploading' : 'queued',
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      referenceThumbnails: thumbs,
+      previousVideoId: previousVideoId || undefined,
+      isDemo: config.demoMode,
+    };
+
+    setJobs((prev) => [placeholderJob, ...prev]);
+    setSelectedJobId(tempJobId);
+
+    try {
+      const referencePayload: Array<{ file_id?: string; image_url?: string }> = [];
+      const updatedImages = [...images];
+
+      for (let idx = 0; idx < updatedImages.length; idx++) {
+        const item = updatedImages[idx];
+        if (item.source === 'url' && item.externalUrl) {
+          referencePayload.push({ image_url: item.externalUrl });
+        } else if (item.source === 'file') {
+          if (
+            item.uploadedFileId &&
+            !config.demoMode === !item.uploadedFileId.startsWith('file_demo_') &&
+            config.baseUrl.toLowerCase().includes('api.meta.ai')
+          ) {
+            referencePayload.push({ file_id: item.uploadedFileId });
+          } else if (item.file) {
+            updatedImages[idx] = { ...item, uploadStatus: 'uploading', uploadError: undefined };
+            setImages([...updatedImages]);
+            try {
+              const prepared = await prepareReferenceImage(item.file, config);
+              updatedImages[idx] = {
+                ...item,
+                uploadedFileId: prepared.file_id,
+                uploadStatus: 'uploaded',
+              };
+              setImages([...updatedImages]);
+              referencePayload.push(
+                prepared.file_id ? { file_id: prepared.file_id } : { image_url: prepared.image_url }
+              );
+            } catch (uploadErr) {
+              const msg = uploadErr instanceof Error ? uploadErr.message : String(uploadErr);
+              updatedImages[idx] = {
+                ...item,
+                uploadStatus: 'error',
+                uploadError: msg,
+              };
+              setImages([...updatedImages]);
+              throw new Error(`Xử lý ảnh "${item.name}" thất bại: ${msg}`);
+            }
+          }
+        }
+      }
+
+      const created = await createVideoGeneration(
+        {
+          model: config.model || DEFAULT_CONFIG.model,
+          prompt: trimmedPrompt,
+          duration,
+          ratio,
+          referenceImages: referencePayload,
+          previousVideoId: previousVideoId.trim() || undefined,
+        },
+        config
+      );
+
+      setJobs((prev) =>
+        prev.map((j) =>
+          j.id === tempJobId
+            ? {
+                ...j,
+                id: created.id,
+                status: created.status,
+                videoUrl: created.videoUrl,
+                statusPath: created.statusPath,
+                rawResponse: created.raw,
+                updatedAt: Date.now(),
+              }
+            : j
+        )
+      );
+      setSelectedJobId(created.id);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      setErrorBanner(message);
+      setJobs((prev) =>
+        prev.map((j) =>
+          j.id === tempJobId
+            ? {
+                ...j,
+                status: 'failed',
+                error: message,
+                updatedAt: Date.now(),
+              }
+            : j
+        )
+      );
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleGenerate = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    setErrorBanner(null);
+
+    if (!config.demoMode && !config.apiKey.trim()) {
+      setSettingsOpen(true);
+      setErrorBanner('Vui lòng nhập API Key (hoặc bật Chế độ Demo) để bắt đầu.');
+      return;
+    }
+
+    if (generationMode === 'batch') {
+      await runBatchGeneration();
+    } else {
+      await runSingleGeneration();
+    }
+  };
+
+  const handleSyncRemote = async () => {
+    setErrorBanner(null);
+    setSyncing(true);
+    try {
+      const remoteJobs = await listRemoteVideos(config);
+      setJobs((prev) => {
+        const byId = new Map(prev.map((j) => [j.id, j]));
+        for (const rj of remoteJobs) {
+          const existing = byId.get(rj.id);
+          if (existing) {
+            byId.set(rj.id, {
+              ...existing,
+              status: rj.status,
+              progress: rj.progress ?? existing.progress,
+              videoUrl: rj.videoUrl ?? existing.videoUrl,
+              error: rj.error ?? existing.error,
+              rawResponse: rj.rawResponse,
+              updatedAt: Date.now(),
+            });
+          } else {
+            byId.set(rj.id, rj);
+          }
+        }
+        return Array.from(byId.values()).sort((a, b) => b.createdAt - a.createdAt);
+      });
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSyncing(false);
+    }
+  };
+
+  const handleDeleteJob = (id: string) => {
+    setJobs((prev) => {
+      const next = prev.filter((j) => j.id !== id);
+      if (selectedJobId === id) {
+        setSelectedJobId(next[0]?.id ?? null);
+      }
+      return next;
+    });
+  };
+
+  const hasApiKey = Boolean(config.apiKey.trim());
+
+  return (
+    <div className="min-h-screen led-ambient-bg flex flex-col relative overflow-hidden">
+      {/* Ambient floating LED light orbs */}
+      <div className="pointer-events-none fixed inset-0 overflow-hidden">
+        <div className="led-orb-1 absolute -top-28 left-[8%] h-[420px] w-[420px] rounded-full bg-sky-500/20 blur-[120px]" />
+        <div className="led-orb-2 absolute top-[18%] right-[6%] h-[460px] w-[460px] rounded-full bg-violet-500/20 blur-[130px]" />
+        <div className="led-orb-1 absolute -bottom-32 left-[42%] h-[360px] w-[480px] rounded-full bg-fuchsia-500/15 blur-[130px]" />
+      </div>
+
+      {/* Top LED hairline */}
+      <div className="led-hairline relative z-40 h-[2px] w-full" />
+
+      {/* Luminous Frosted Top Bar */}
+      <header className="sticky top-0 z-30 border-b border-white/[0.1] bg-[#0f131f]/75 backdrop-blur-2xl">
+        <div className="mx-auto flex h-16 max-w-[1400px] items-center justify-between px-5 sm:px-8">
+          <div className="flex items-center gap-3">
+            <span className="h-2.5 w-2.5 rounded-full bg-sky-400 shadow-[0_0_12px_rgba(56,189,248,0.95)]" />
+            <span className="text-[14px] font-semibold tracking-[0.26em] text-white">MUSE</span>
+            <span className="h-3.5 w-px bg-white/20" />
+            <span className="font-mono text-[11px] text-sky-200/80">{config.model}</span>
+          </div>
+
+          <div className="flex items-center gap-3">
+            {activeCount > 0 && (
+              <span className="hidden sm:inline-flex items-center gap-2 rounded-full border border-sky-400/35 bg-sky-400/15 px-3 py-1 text-[11px] font-medium text-sky-200">
+                <Loader2 className="h-3 w-3 animate-spin" />
+                Đang chạy {activeCount} luồng
+              </span>
+            )}
+
+            <button
+              type="button"
+              onClick={() => setSettingsOpen(true)}
+              className="inline-flex items-center gap-2.5 rounded-full border border-white/20 bg-white/[0.07] px-4 py-1.5 text-xs font-medium text-white shadow-[0_0_20px_rgba(56,189,248,0.18)] hover:border-sky-400/60 hover:bg-white/[0.12] hover:shadow-[0_0_26px_rgba(56,189,248,0.35)] transition-all cursor-pointer"
+            >
+              <span
+                className={`h-2 w-2 rounded-full ${
+                  config.demoMode
+                    ? 'bg-amber-400 shadow-[0_0_10px_rgba(251,191,36,0.95)]'
+                    : hasApiKey
+                    ? 'bg-emerald-400 shadow-[0_0_10px_rgba(52,211,153,0.95)]'
+                    : 'bg-rose-400 shadow-[0_0_10px_rgba(251,113,133,0.95)] animate-pulse'
+                }`}
+              />
+              <span>
+                {config.demoMode ? 'Chế độ Demo' : hasApiKey ? 'API Đã kết nối' : 'Nạp API Key'}
+              </span>
+            </button>
+          </div>
+        </div>
+      </header>
+
+      {/* Main Studio Workspace */}
+      <main className="relative z-10 mx-auto w-full max-w-[1400px] flex-1 px-5 sm:px-8 py-7">
+        {errorBanner && (
+          <div className="mb-6 flex items-center justify-between gap-3 rounded-2xl border border-rose-400/35 bg-rose-500/15 px-4 py-3 text-xs text-rose-100 shadow-[0_0_24px_rgba(244,63,94,0.2)]">
+            <div className="flex items-center gap-2.5">
+              <AlertCircle className="h-4 w-4 shrink-0 text-rose-300" />
+              <span>{errorBanner}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setErrorBanner(null)}
+              className="rounded-full p-1 text-rose-200 hover:bg-rose-500/25 cursor-pointer"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
+
+        <div className="flex flex-col lg:flex-row gap-7 items-start">
+          {/* Left Composer Rail with LED Rim */}
+          <form
+            onSubmit={handleGenerate}
+            className="led-card w-full lg:w-[430px] shrink-0 rounded-3xl p-6 space-y-5"
+          >
+            {/* Mode Switcher: Batch vs Single */}
+            <div className="grid grid-cols-2 gap-1.5 rounded-2xl border border-white/12 bg-white/[0.04] p-1">
+              <button
+                type="button"
+                onClick={() => setGenerationMode('batch')}
+                className={`inline-flex items-center justify-center gap-1.5 rounded-xl py-2 text-xs font-semibold transition-all cursor-pointer ${
+                  generationMode === 'batch'
+                    ? 'bg-white text-slate-950 shadow-[0_0_16px_rgba(56,189,248,0.55)]'
+                    : 'text-slate-300 hover:text-white'
+                }`}
+              >
+                <Layers className="h-3.5 w-3.5" />
+                Đa luồng (1 ảnh = 1 video)
+              </button>
+              <button
+                type="button"
+                onClick={() => setGenerationMode('single')}
+                className={`inline-flex items-center justify-center gap-1.5 rounded-xl py-2 text-xs font-semibold transition-all cursor-pointer ${
+                  generationMode === 'single'
+                    ? 'bg-white text-slate-950 shadow-[0_0_16px_rgba(56,189,248,0.55)]'
+                    : 'text-slate-300 hover:text-white'
+                }`}
+              >
+                <Film className="h-3.5 w-3.5" />
+                1 Video (Gộp ảnh)
+              </button>
+            </div>
+
+            {/* Reference Images */}
+            <ImageUploader
+              mode={generationMode}
+              images={images}
+              onAddFiles={handleAddFiles}
+              onAddUrl={handleAddUrl}
+              onRemove={handleRemoveImage}
+              onInsertTag={handleInsertTag}
+              onUpdateCustomPrompt={handleUpdateCustomPrompt}
+            />
+
+            {/* Concurrency control in Batch Mode */}
+            {generationMode === 'batch' && (
+              <div className="flex items-center justify-between rounded-2xl border border-white/10 bg-white/[0.03] px-3.5 py-2.5">
+                <span className="text-[11px] font-medium text-slate-300">Số luồng song song</span>
+                <div className="flex items-center gap-1">
+                  {[
+                    { label: '2', value: 2 },
+                    { label: '3', value: 3 },
+                    { label: '5', value: 5 },
+                    { label: 'Tất cả', value: 20 },
+                  ].map((opt) => (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      onClick={() => setConcurrency(opt.value)}
+                      className={`rounded-lg px-2.5 py-1 text-[11px] font-mono font-semibold transition-all cursor-pointer ${
+                        concurrency === opt.value
+                          ? 'bg-sky-400/25 border border-sky-400/60 text-sky-100'
+                          : 'text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* Previous Video Link (Single mode) */}
+            {generationMode === 'single' && previousVideoId && (
+              <div className="flex items-center justify-between gap-2 rounded-2xl border border-sky-400/35 bg-sky-500/10 px-3.5 py-2.5 shadow-[0_0_18px_rgba(56,189,248,0.18)]">
+                <div className="flex items-center gap-2 min-w-0">
+                  <Link2 className="h-3.5 w-3.5 text-sky-300 shrink-0" />
+                  <span className="truncate font-mono text-[11px] text-sky-100">
+                    Nối tiếp: {previousVideoId}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setPreviousVideoId('')}
+                  className="text-sky-200 hover:text-white cursor-pointer"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            )}
+
+            <div className="h-px bg-gradient-to-r from-transparent via-white/15 to-transparent" />
+
+            {/* Prompt */}
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between">
+                <label
+                  htmlFor="prompt-input"
+                  className="text-[11px] font-semibold uppercase tracking-[0.1em] text-slate-300"
+                >
+                  {generationMode === 'batch' ? 'Prompt chung cho các ảnh' : 'Prompt'}
+                </label>
+                {generationMode === 'single' && images.length > 0 && (
+                  <div className="flex items-center gap-1 overflow-x-auto max-w-[240px]">
+                    {images.map((img, i) => (
+                      <button
+                        key={img.id}
+                        type="button"
+                        onClick={() => handleInsertTag(`@Image${i + 1}`)}
+                        className="rounded-md border border-sky-400/35 bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-mono text-sky-200 hover:bg-sky-400 hover:text-slate-950 transition-colors cursor-pointer shrink-0"
+                      >
+                        +@Image{i + 1}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <textarea
+                id="prompt-input"
+                ref={promptRef}
+                rows={4}
+                value={prompt}
+                onChange={(e) => setPrompt(e.target.value)}
+                onKeyDown={(e) => {
+                  if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                    handleGenerate();
+                  }
+                }}
+                placeholder={
+                  generationMode === 'batch'
+                    ? 'Mô tả chuyển động chung áp dụng cho tất cả ảnh (những ảnh có prompt riêng sẽ ưu tiên prompt riêng)...'
+                    : 'Mô tả chuyển động, ánh sáng và lời thoại trong dấu ngoặc kép "..."'
+                }
+                className="w-full resize-none rounded-2xl border border-white/15 bg-white/[0.05] px-4 py-3.5 text-[13.5px] leading-relaxed text-white placeholder:text-slate-400 focus:border-sky-400/70 focus:bg-white/[0.08] focus:shadow-[0_0_24px_rgba(56,189,248,0.2)] focus:outline-none transition-all"
+              />
+            </div>
+
+            {/* Aspect Ratio */}
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-semibold uppercase tracking-[0.1em] text-slate-300">
+                  Khung hình
+                </span>
+                <span className="font-mono text-[11px] text-sky-300/90">
+                  {ASPECT_RATIO_OPTIONS.find((o) => o.value === ratio)?.resolution}
+                </span>
+              </div>
+              <div className="grid grid-cols-6 gap-1.5">
+                {ASPECT_RATIO_OPTIONS.map((opt) => {
+                  const active = ratio === opt.value;
+                  return (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      onClick={() => setRatio(opt.value)}
+                      title={`${opt.label} (${opt.hint})`}
+                      className={`rounded-xl py-2 text-[11px] font-mono font-semibold transition-all cursor-pointer ${
+                        active
+                          ? 'bg-white text-slate-950 shadow-[0_0_18px_rgba(56,189,248,0.65)] ring-1 ring-sky-300'
+                          : 'border border-white/12 bg-white/[0.04] text-slate-300 hover:border-sky-400/40 hover:bg-white/[0.09] hover:text-white'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Duration */}
+            <div className="space-y-3">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-semibold uppercase tracking-[0.1em] text-slate-300">
+                  Thời lượng
+                </span>
+                <span className="rounded-full border border-sky-400/35 bg-sky-500/15 px-2.5 py-0.5 font-mono text-xs font-semibold text-sky-200 shadow-[0_0_12px_rgba(56,189,248,0.25)]">
+                  {duration}s
+                </span>
+              </div>
+              <input
+                type="range"
+                min={4}
+                max={30}
+                step={1}
+                value={duration}
+                onChange={(e) => setDuration(Number(e.target.value))}
+                className="luxury-slider"
+              />
+            </div>
+
+            {/* Luminous LED Primary CTA */}
+            <button
+              type="submit"
+              disabled={submitting}
+              className="led-cta group w-full inline-flex items-center justify-center gap-2 rounded-full px-6 py-3.5 text-[13.5px] font-semibold text-white disabled:opacity-50 disabled:cursor-not-allowed transition-all cursor-pointer"
+            >
+              {submitting ? (
+                <>
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                  Đang khởi chạy đa luồng...
+                </>
+              ) : generationMode === 'batch' ? (
+                <>
+                  <Sparkles className="h-4 w-4" />
+                  <span>
+                    Tạo {images.length > 0 ? `${images.length} Video` : 'Đa luồng'} song song
+                  </span>
+                  <ArrowUpRight className="h-4 w-4 transition-transform group-hover:translate-x-0.5 group-hover:-translate-y-0.5" />
+                </>
+              ) : (
+                <>
+                  <Sparkles className="h-4 w-4" />
+                  <span>Tạo Video</span>
+                  <ArrowUpRight className="h-4 w-4 transition-transform group-hover:translate-x-0.5 group-hover:-translate-y-0.5" />
+                </>
+              )}
+            </button>
+          </form>
+
+          {/* Right Stage / Multi-thread Grid */}
+          <div className="flex-1 min-w-0 w-full space-y-5">
+            {/* View Mode Toggle Bar */}
+            {jobs.length > 0 && (
+              <div className="flex items-center justify-between">
+                <div className="inline-flex items-center gap-1 rounded-full border border-white/12 bg-white/[0.04] p-1">
+                  <button
+                    type="button"
+                    onClick={() => setViewMode('stage')}
+                    className={`inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-medium transition-all cursor-pointer ${
+                      viewMode === 'stage'
+                        ? 'bg-white text-slate-950 shadow-sm'
+                        : 'text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    <MonitorPlay className="h-3.5 w-3.5" />
+                    Sân khấu
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setViewMode('grid')}
+                    className={`inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-medium transition-all cursor-pointer ${
+                      viewMode === 'grid'
+                        ? 'bg-white text-slate-950 shadow-sm'
+                        : 'text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    <LayoutGrid className="h-3.5 w-3.5" />
+                    Lưới đa luồng ({jobs.length})
+                  </button>
+                </div>
+
+                {activeCount > 0 && (
+                  <span className="text-xs font-mono text-sky-300">
+                    {activeCount} đang xử lý · {jobs.filter((j) => j.status === 'completed').length} hoàn tất
+                  </span>
+                )}
+              </div>
+            )}
+
+            {viewMode === 'grid' && jobs.length > 0 ? (
+              <BatchGridView
+                jobs={jobs}
+                config={config}
+                onOpenStage={(id) => {
+                  setSelectedJobId(id);
+                  setViewMode('stage');
+                }}
+                onRefreshJob={refreshSingleJob}
+                onDeleteJob={handleDeleteJob}
+              />
+            ) : (
+              <>
+                <VideoPreview
+                  job={selectedJob}
+                  config={config}
+                  onRefreshJob={refreshSingleJob}
+                  onContinueFromVideo={(job) => {
+                    setGenerationMode('single');
+                    setPreviousVideoId(job.id);
+                    promptRef.current?.focus();
+                  }}
+                  onRetryPrompt={(job) => {
+                    setPrompt(job.prompt);
+                    setDuration(job.duration);
+                    setRatio(job.ratio);
+                    promptRef.current?.focus();
+                  }}
+                  onUseTemplate={(text) => {
+                    setPrompt(text);
+                    promptRef.current?.focus();
+                  }}
+                />
+
+                <JobHistory
+                  jobs={jobs}
+                  selectedJobId={selectedJob?.id ?? null}
+                  syncing={syncing}
+                  canSync={!config.demoMode && hasApiKey}
+                  onSelect={setSelectedJobId}
+                  onDelete={handleDeleteJob}
+                  onSyncRemote={handleSyncRemote}
+                />
+              </>
+            )}
+          </div>
+        </div>
+      </main>
+
+      <ApiSettingsModal
+        open={settingsOpen}
+        config={config}
+        onClose={() => setSettingsOpen(false)}
+        onSave={setConfig}
+      />
+    </div>
+  );
+}
+
+export default App;

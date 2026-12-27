@@ -1,0 +1,202 @@
+@import "tailwindcss";
+
+@layer base {
+  body {
+    font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+    background-color: #0d1017;
+    color: #f8fafc;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+    overflow-x: hidden;
+  }
+
+  code, pre, .font-mono {
+    font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+  }
+
+  .font-serif-display {
+    font-family: 'Instrument Serif', Georgia, serif;
+  }
+}
+
+@keyframes led-shift {
+  0% {
+    background-position: 0% 50%;
+  }
+  50% {
+    background-position: 100% 50%;
+  }
+  100% {
+    background-position: 0% 50%;
+  }
+}
+
+@keyframes orb-float {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) scale(1);
+    opacity: 0.55;
+  }
+  50% {
+    transform: translate3d(18px, -14px, 0) scale(1.08);
+    opacity: 0.8;
+  }
+}
+
+@keyframes orb-float-reverse {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) scale(1);
+    opacity: 0.45;
+  }
+  50% {
+    transform: translate3d(-20px, 16px, 0) scale(1.1);
+    opacity: 0.72;
+  }
+}
+
+/* Luminous ambient LED background */
+.led-ambient-bg {
+  position: relative;
+  background-color: #0d1017;
+  background-image:
+    radial-gradient(ellipse 75% 50% at 15% -5%, rgba(56, 189, 248, 0.22), transparent 60%),
+    radial-gradient(ellipse 70% 45% at 85% 0%, rgba(139, 92, 246, 0.24), transparent 60%),
+    radial-gradient(ellipse 60% 45% at 50% 100%, rgba(232, 121, 249, 0.14), transparent 65%);
+}
+
+.led-orb-1 {
+  animation: orb-float 10s ease-in-out infinite;
+}
+
+.led-orb-2 {
+  animation: orb-float-reverse 13s ease-in-out infinite;
+}
+
+/* Luxury glass card with sleek LED edge light */
+.led-card {
+  position: relative;
+  background: linear-gradient(160deg, rgba(26, 31, 46, 0.82) 0%, rgba(17, 21, 33, 0.88) 100%);
+  backdrop-filter: blur(24px);
+  box-shadow:
+    inset 0 1px 0 0 rgba(255, 255, 255, 0.12),
+    0 20px 55px -18px rgba(0, 0, 0, 0.65),
+    0 0 38px -12px rgba(99, 102, 241, 0.28);
+}
+
+.led-card::before {
+  content: '';
+  position: absolute;
+  inset: -1px;
+  border-radius: inherit;
+  padding: 1px;
+  background: linear-gradient(
+    120deg,
+    rgba(56, 189, 248, 0.65),
+    rgba(139, 92, 246, 0.55),
+    rgba(232, 121, 249, 0.5),
+    rgba(56, 189, 248, 0.65)
+  );
+  background-size: 260% 260%;
+  animation: led-shift 7s ease infinite;
+  -webkit-mask:
+    linear-gradient(#fff 0 0) content-box,
+    linear-gradient(#fff 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+  pointer-events: none;
+  opacity: 0.75;
+}
+
+/* Top glowing LED strip */
+.led-hairline {
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(56, 189, 248, 0.85) 22%,
+    rgba(167, 139, 250, 0.95) 50%,
+    rgba(232, 121, 249, 0.85) 78%,
+    transparent 100%
+  );
+  background-size: 200% 100%;
+  animation: led-shift 6s ease infinite;
+  box-shadow: 0 0 16px rgba(56, 189, 248, 0.55);
+}
+
+/* Luminous LED CTA button */
+.led-cta {
+  position: relative;
+  background: linear-gradient(110deg, #38bdf8 0%, #818cf8 48%, #e879f9 100%);
+  background-size: 220% 220%;
+  animation: led-shift 5s ease infinite;
+  box-shadow:
+    0 0 26px rgba(99, 102, 241, 0.45),
+    0 0 12px rgba(56, 189, 248, 0.35),
+    inset 0 1px 1px rgba(255, 255, 255, 0.45);
+}
+
+.led-cta:hover {
+  box-shadow:
+    0 0 36px rgba(129, 140, 248, 0.7),
+    0 0 18px rgba(56, 189, 248, 0.55),
+    inset 0 1px 1px rgba(255, 255, 255, 0.6);
+  filter: brightness(1.08);
+}
+
+/* Glowing LED range slider */
+input[type='range'].luxury-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 4px;
+  background: linear-gradient(90deg, rgba(56, 189, 248, 0.65), rgba(168, 85, 247, 0.75), rgba(232, 121, 249, 0.65));
+  border-radius: 9999px;
+  outline: none;
+  box-shadow: 0 0 12px rgba(99, 102, 241, 0.45);
+}
+
+input[type='range'].luxury-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 16px;
+  height: 16px;
+  border-radius: 9999px;
+  background: #ffffff;
+  border: 2px solid #38bdf8;
+  box-shadow:
+    0 0 14px rgba(56, 189, 248, 0.9),
+    0 0 4px rgba(255, 255, 255, 0.9);
+  cursor: pointer;
+  transition: transform 0.15s ease, box-shadow 0.15s ease;
+}
+
+input[type='range'].luxury-slider::-webkit-slider-thumb:hover {
+  transform: scale(1.18);
+  box-shadow: 0 0 20px rgba(56, 189, 248, 1);
+}
+
+input[type='range'].luxury-slider::-moz-range-thumb {
+  width: 16px;
+  height: 16px;
+  border-radius: 9999px;
+  background: #ffffff;
+  border: 2px solid #38bdf8;
+  box-shadow: 0 0 14px rgba(56, 189, 248, 0.9);
+  cursor: pointer;
+}
+
+/* Clean scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.25);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(56, 189, 248, 0.5);
+}
