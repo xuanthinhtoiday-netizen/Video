@@ -25,7 +25,6 @@ import {
   type MuseApiConfig,
   type ReferenceImage,
   type StudioTab,
-  type UpscaleTarget,
   type VideoJob,
 } from './types/muse';
 import {
@@ -37,7 +36,6 @@ import {
 } from './services/museApi';
 import { stripMp4MetadataBuffer } from './utils/mp4MetadataCleaner';
 import { buildZipBlob, type ZipEntryInput } from './utils/zipBuilder';
-import { upscaleVideoBlob } from './utils/videoUpscaler';
 import { ApiSettingsModal } from './components/ApiSettingsModal';
 import { ImageUploader } from './components/ImageUploader';
 import { VideoPreview } from './components/VideoPreview';
@@ -112,8 +110,6 @@ export function App() {
 
   const cleanedBlobsRef = useRef<Map<string, Blob>>(new Map());
   const cleaningInFlightRef = useRef<Set<string>>(new Set());
-  const upscaledBlobsRef = useRef<Map<string, { blob: Blob; ext: 'mp4' | 'webm' }>>(new Map());
-  const upscaleRunningRef = useRef<boolean>(false);
 
   useEffect(() => {
     try {
@@ -128,8 +124,6 @@ export function App() {
       const toSave = jobs.slice(0, 60).map((j) => ({
         ...j,
         cleanedBlobUrl: undefined,
-        upscaledBlobUrl: undefined,
-        upscaleStatus: j.upscaleStatus === 'upscaling' ? undefined : j.upscaleStatus,
         metadataStatus: j.metadataStatus === 'cleaning' ? undefined : j.metadataStatus,
         referenceThumbnails: j.referenceThumbnails.filter((u) => !u.startsWith('blob:')),
       }));
@@ -197,84 +191,6 @@ export function App() {
       }
     });
   }, [pendingCleanIdsKey, config]);
-
-  // Sequential Auto-Upscale queue (720p -> 1080p / 2K / 4K with WebGL2 CAS sharpening + audio)
-  const autoUpscaleTarget: UpscaleTarget = config.autoUpscale ?? '1080p';
-  const nextUpscaleCandidateId =
-    autoUpscaleTarget !== 'off'
-      ? jobs.find(
-          (j) =>
-            j.status === 'completed' &&
-            !j.upscaledBlobUrl &&
-            j.upscaleStatus !== 'upscaling' &&
-            j.upscaleStatus !== 'failed' &&
-            (!autoStripEnabled || j.metadataStatus === 'cleaned' || j.metadataStatus === 'failed')
-        )?.id ?? null
-      : null;
-
-  useEffect(() => {
-    if (!nextUpscaleCandidateId || autoUpscaleTarget === 'off' || upscaleRunningRef.current) {
-      return;
-    }
-
-    const jobId = nextUpscaleCandidateId;
-    const targetJob = jobsRef.current.find((j) => j.id === jobId);
-    if (!targetJob || targetJob.status !== 'completed') return;
-
-    upscaleRunningRef.current = true;
-    setJobs((prev) =>
-      prev.map((j) =>
-        j.id === jobId ? { ...j, upscaleStatus: 'upscaling', upscaleProgress: 1 } : j
-      )
-    );
-
-    (async () => {
-      try {
-        let sourceBlob = cleanedBlobsRef.current.get(jobId);
-        if (!sourceBlob) {
-          const buf = await fetchJobVideoBuffer(targetJob, config);
-          sourceBlob = new Blob([buf], { type: 'video/mp4' });
-        }
-
-        const result = await upscaleVideoBlob({
-          sourceBlob,
-          target: autoUpscaleTarget,
-          stripMetadata: autoStripEnabled,
-          onProgress: (pct) => {
-            setJobs((prev) =>
-              prev.map((j) => (j.id === jobId ? { ...j, upscaleProgress: pct } : j))
-            );
-          },
-        });
-
-        const blobUrl = URL.createObjectURL(result.blob);
-        upscaledBlobsRef.current.set(jobId, { blob: result.blob, ext: result.extension });
-
-        setJobs((prev) =>
-          prev.map((j) =>
-            j.id === jobId
-              ? {
-                  ...j,
-                  upscaledBlobUrl: blobUrl,
-                  upscaledMimeType: result.mimeType,
-                  upscaledResolution: result.label,
-                  upscaleStatus: 'upscaled',
-                  upscaleProgress: 100,
-                  updatedAt: Date.now(),
-                }
-              : j
-          )
-        );
-      } catch (err) {
-        console.warn('Auto upscale failed for', jobId, err);
-        setJobs((prev) =>
-          prev.map((j) => (j.id === jobId ? { ...j, upscaleStatus: 'failed' } : j))
-        );
-      } finally {
-        upscaleRunningRef.current = false;
-      }
-    })();
-  }, [nextUpscaleCandidateId, autoUpscaleTarget, autoStripEnabled, config]);
 
   const selectedJob = jobs.find((j) => j.id === selectedJobId) ?? jobs[0] ?? null;
 
@@ -837,11 +753,7 @@ export function App() {
     if (target?.cleanedBlobUrl?.startsWith('blob:')) {
       URL.revokeObjectURL(target.cleanedBlobUrl);
     }
-    if (target?.upscaledBlobUrl?.startsWith('blob:')) {
-      URL.revokeObjectURL(target.upscaledBlobUrl);
-    }
     cleanedBlobsRef.current.delete(id);
-    upscaledBlobsRef.current.delete(id);
     setJobs((prev) => {
       const next = prev.filter((j) => j.id !== id);
       if (selectedJobId === id) {
@@ -866,10 +778,7 @@ export function App() {
         const job = completed[i];
         setDownloadingAll(`Đang đóng gói ${i + 1}/${completed.length}...`);
 
-        const upscaledEntry = upscaledBlobsRef.current.get(job.id);
-        let blob: Blob | undefined = upscaledEntry?.blob || cleanedBlobsRef.current.get(job.id);
-        const ext = upscaledEntry?.ext || 'mp4';
-
+        let blob = cleanedBlobsRef.current.get(job.id);
         if (!blob) {
           const buffer = await fetchJobVideoBuffer(job, config);
           if (config.autoStripMetadata !== false) {
@@ -885,10 +794,10 @@ export function App() {
           .replace(/\.[^.]+$/, '')
           .replace(/[^a-zA-Z0-9_-]+/g, '_')
           .slice(0, 36);
-        let fileName = `${String(i + 1).padStart(2, '0')}_${rawBase || 'video'}.${ext}`;
+        let fileName = `${String(i + 1).padStart(2, '0')}_${rawBase || 'video'}.mp4`;
         let dup = 1;
         while (usedNames.has(fileName)) {
-          fileName = `${String(i + 1).padStart(2, '0')}_${rawBase || 'video'}_${dup++}.${ext}`;
+          fileName = `${String(i + 1).padStart(2, '0')}_${rawBase || 'video'}_${dup++}.mp4`;
         }
         usedNames.add(fileName);
 
@@ -1402,43 +1311,8 @@ export function App() {
                   }`}
                 >
                   <ShieldCheck className="h-3.5 w-3.5" />
-                  <span>Xóa metadata: {autoStripEnabled ? 'BẬT' : 'TẮT'}</span>
+                  <span>Tự xóa metadata AI: {autoStripEnabled ? 'BẬT' : 'TẮT'}</span>
                 </button>
-
-                {/* Auto Upscale Quality Selector */}
-                <div
-                  title="Tự động nâng cấp chất lượng video từ 720p lên 1080p / 2K / 4K bằng WebGL2 CAS Sharpening ngay khi hoàn tất"
-                  className="inline-flex items-center gap-1 rounded-full border border-violet-400/35 bg-violet-500/10 px-2 py-1"
-                >
-                  <Sparkles className="h-3 w-3 text-fuchsia-300 ml-1" />
-                  <span className="text-[11px] font-medium text-violet-200 mr-0.5">Nâng cấp:</span>
-                  {(
-                    [
-                      { value: 'off', label: 'Tắt' },
-                      { value: '1080p', label: '1080p' },
-                      { value: '2k', label: '2K' },
-                      { value: '4k', label: '4K' },
-                    ] as Array<{ value: UpscaleTarget; label: string }>
-                  ).map((opt) => (
-                    <button
-                      key={opt.value}
-                      type="button"
-                      onClick={() =>
-                        setConfig((prev) => ({
-                          ...prev,
-                          autoUpscale: opt.value,
-                        }))
-                      }
-                      className={`rounded-full px-2 py-0.5 text-[10px] font-mono font-semibold transition-all cursor-pointer ${
-                        autoUpscaleTarget === opt.value
-                          ? 'bg-white text-slate-950 shadow-[0_0_10px_rgba(232,121,249,0.65)]'
-                          : 'text-slate-300 hover:text-white'
-                      }`}
-                    >
-                      {opt.label}
-                    </button>
-                  ))}
-                </div>
               </div>
 
               <div className="flex items-center gap-2.5">

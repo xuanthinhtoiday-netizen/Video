@@ -532,9 +532,6 @@ export function buildVideoContentUrl(
   config: MuseApiConfig,
   options?: { download?: boolean }
 ): string {
-  if (job.upscaledBlobUrl) {
-    return job.upscaledBlobUrl;
-  }
   if (job.cleanedBlobUrl) {
     return job.cleanedBlobUrl;
   }

@@ -7,7 +7,6 @@ import {
   RefreshCw,
   Trash2,
   ShieldCheck,
-  Sparkles,
 } from 'lucide-react';
 import type { MuseApiConfig, VideoJob } from '../types/muse';
 import { buildVideoContentUrl } from '../services/museApi';
@@ -129,21 +128,6 @@ export const BatchGridView: React.FC<BatchGridViewProps> = ({
                     className="inline-flex items-center text-emerald-300 ml-0.5"
                   >
                     <ShieldCheck className="h-3 w-3" />
-                  </span>
-                )}
-                {job.status === 'completed' && job.upscaleStatus === 'upscaling' && (
-                  <span className="inline-flex items-center gap-0.5 text-fuchsia-300 ml-0.5">
-                    <Loader2 className="h-2.5 w-2.5 animate-spin" />
-                    {job.upscaleProgress ?? 0}%
-                  </span>
-                )}
-                {job.status === 'completed' && job.upscaleStatus === 'upscaled' && (
-                  <span
-                    title={job.upscaledResolution || 'Đã nâng cấp chất lượng'}
-                    className="inline-flex items-center gap-0.5 text-violet-200 font-semibold ml-0.5"
-                  >
-                    <Sparkles className="h-2.5 w-2.5 text-fuchsia-300" />
-                    {job.upscaledResolution?.split(' ')[0] || 'HD'}
                   </span>
                 )}
               </div>

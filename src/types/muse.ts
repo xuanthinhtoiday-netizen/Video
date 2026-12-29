@@ -8,8 +8,6 @@ export type StudioTab = 'video' | 'image';
 
 export type ImagePairingMode = 'cross' | 'zip';
 
-export type UpscaleTarget = 'off' | '1080p' | '2k' | '4k';
-
 export interface MuseApiConfig {
   apiKey: string;
   baseUrl: string;
@@ -18,7 +16,6 @@ export interface MuseApiConfig {
   protocol: VideoProtocol;
   availableModels?: string[];
   autoStripMetadata?: boolean;
-  autoUpscale?: UpscaleTarget;
   demoMode: boolean;
 }
 
@@ -71,11 +68,6 @@ export interface VideoJob {
   previousVideoId?: string;
   videoUrl?: string;
   cleanedBlobUrl?: string;
-  upscaledBlobUrl?: string;
-  upscaledMimeType?: string;
-  upscaledResolution?: string;
-  upscaleStatus?: 'idle' | 'upscaling' | 'upscaled' | 'failed';
-  upscaleProgress?: number;
   metadataStatus?: 'pending' | 'cleaning' | 'cleaned' | 'failed';
   removedMetadataBoxes?: string[];
   statusPath?: string;
@@ -116,6 +108,5 @@ export const DEFAULT_CONFIG: MuseApiConfig = {
   protocol: 'auto',
   availableModels: ['muse-video', 'muse-video-2.0', 'muse-image', 'muse-image-2.0'],
   autoStripMetadata: true,
-  autoUpscale: '1080p',
   demoMode: false,
 };
