@@ -13,6 +13,8 @@ import {
   Type,
   Wand2,
   Image as ImageIcon,
+  ShieldCheck,
+  Download,
 } from 'lucide-react';
 import {
   ASPECT_RATIO_OPTIONS,
@@ -27,10 +29,13 @@ import {
 } from './types/muse';
 import {
   createVideoGeneration,
+  fetchJobVideoBuffer,
   listRemoteVideos,
   pollVideoStatus,
   prepareReferenceImage,
 } from './services/museApi';
+import { stripMp4MetadataBuffer } from './utils/mp4MetadataCleaner';
+import { buildZipBlob, type ZipEntryInput } from './utils/zipBuilder';
 import { ApiSettingsModal } from './components/ApiSettingsModal';
 import { ImageUploader } from './components/ImageUploader';
 import { VideoPreview } from './components/VideoPreview';
@@ -96,11 +101,15 @@ export function App() {
 
   const [submitting, setSubmitting] = useState(false);
   const [syncing, setSyncing] = useState(false);
+  const [downloadingAll, setDownloadingAll] = useState<string | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
 
   const promptRef = useRef<HTMLTextAreaElement>(null);
   const jobsRef = useRef<VideoJob[]>(jobs);
   jobsRef.current = jobs;
+
+  const cleanedBlobsRef = useRef<Map<string, Blob>>(new Map());
+  const cleaningInFlightRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     try {
@@ -114,6 +123,8 @@ export function App() {
     try {
       const toSave = jobs.slice(0, 60).map((j) => ({
         ...j,
+        cleanedBlobUrl: undefined,
+        metadataStatus: j.metadataStatus === 'cleaning' ? undefined : j.metadataStatus,
         referenceThumbnails: j.referenceThumbnails.filter((u) => !u.startsWith('blob:')),
       }));
       localStorage.setItem(STORAGE_JOBS_KEY, JSON.stringify(toSave));
@@ -121,6 +132,65 @@ export function App() {
       // ignore
     }
   }, [jobs]);
+
+  // Automatically strip MP4 container metadata as soon as any video completes
+  const autoStripEnabled = config.autoStripMetadata !== false;
+  const pendingCleanIdsKey = autoStripEnabled
+    ? jobs
+        .filter(
+          (j) =>
+            j.status === 'completed' &&
+            !j.cleanedBlobUrl &&
+            j.metadataStatus !== 'failed' &&
+            !cleaningInFlightRef.current.has(j.id)
+        )
+        .map((j) => j.id)
+        .join(',')
+    : '';
+
+  useEffect(() => {
+    if (!pendingCleanIdsKey) return;
+    const ids = pendingCleanIdsKey.split(',').filter(Boolean);
+
+    ids.forEach(async (jobId) => {
+      if (cleaningInFlightRef.current.has(jobId)) return;
+      const target = jobsRef.current.find((j) => j.id === jobId);
+      if (!target || target.status !== 'completed') return;
+
+      cleaningInFlightRef.current.add(jobId);
+      setJobs((prev) =>
+        prev.map((j) => (j.id === jobId ? { ...j, metadataStatus: 'cleaning' } : j))
+      );
+
+      try {
+        const buffer = await fetchJobVideoBuffer(target, config);
+        const result = stripMp4MetadataBuffer(buffer);
+        const blobUrl = URL.createObjectURL(result.blob);
+        cleanedBlobsRef.current.set(jobId, result.blob);
+
+        setJobs((prev) =>
+          prev.map((j) =>
+            j.id === jobId
+              ? {
+                  ...j,
+                  cleanedBlobUrl: blobUrl,
+                  metadataStatus: 'cleaned',
+                  removedMetadataBoxes: result.removedBoxes,
+                  updatedAt: Date.now(),
+                }
+              : j
+          )
+        );
+      } catch (err) {
+        console.warn('Auto metadata clean failed for', jobId, err);
+        setJobs((prev) =>
+          prev.map((j) => (j.id === jobId ? { ...j, metadataStatus: 'failed' } : j))
+        );
+      } finally {
+        cleaningInFlightRef.current.delete(jobId);
+      }
+    });
+  }, [pendingCleanIdsKey, config]);
 
   const selectedJob = jobs.find((j) => j.id === selectedJobId) ?? jobs[0] ?? null;
 
@@ -679,6 +749,11 @@ export function App() {
   };
 
   const handleDeleteJob = (id: string) => {
+    const target = jobs.find((j) => j.id === id);
+    if (target?.cleanedBlobUrl?.startsWith('blob:')) {
+      URL.revokeObjectURL(target.cleanedBlobUrl);
+    }
+    cleanedBlobsRef.current.delete(id);
     setJobs((prev) => {
       const next = prev.filter((j) => j.id !== id);
       if (selectedJobId === id) {
@@ -686,6 +761,68 @@ export function App() {
       }
       return next;
     });
+  };
+
+  const handleDownloadAllVideos = async () => {
+    const completed = jobs.filter((j) => j.status === 'completed');
+    if (completed.length === 0) return;
+
+    setErrorBanner(null);
+    setDownloadingAll(`Đang chuẩn bị 0/${completed.length}...`);
+
+    try {
+      const entries: ZipEntryInput[] = [];
+      const usedNames = new Set<string>();
+
+      for (let i = 0; i < completed.length; i++) {
+        const job = completed[i];
+        setDownloadingAll(`Đang đóng gói ${i + 1}/${completed.length}...`);
+
+        let blob = cleanedBlobsRef.current.get(job.id);
+        if (!blob) {
+          const buffer = await fetchJobVideoBuffer(job, config);
+          if (config.autoStripMetadata !== false) {
+            const cleaned = stripMp4MetadataBuffer(buffer);
+            blob = cleaned.blob;
+            cleanedBlobsRef.current.set(job.id, blob);
+          } else {
+            blob = new Blob([buffer], { type: 'video/mp4' });
+          }
+        }
+
+        const rawBase = (job.sourceImageName || job.id.slice(0, 12))
+          .replace(/\.[^.]+$/, '')
+          .replace(/[^a-zA-Z0-9_-]+/g, '_')
+          .slice(0, 36);
+        let fileName = `${String(i + 1).padStart(2, '0')}_${rawBase || 'video'}.mp4`;
+        let dup = 1;
+        while (usedNames.has(fileName)) {
+          fileName = `${String(i + 1).padStart(2, '0')}_${rawBase || 'video'}_${dup++}.mp4`;
+        }
+        usedNames.add(fileName);
+
+        const bytes = new Uint8Array(await blob.arrayBuffer());
+        entries.push({ name: fileName, data: bytes });
+      }
+
+      setDownloadingAll('Đang nén tệp ZIP...');
+      const zipBlob = buildZipBlob(entries);
+      const url = URL.createObjectURL(zipBlob);
+      const a = document.createElement('a');
+      const stamp = new Date().toISOString().slice(0, 16).replace(/[-:T]/g, '');
+      a.href = url;
+      a.download = `muse-videos-${stamp}.zip`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(url), 10000);
+    } catch (err) {
+      setErrorBanner(
+        `Lỗi khi tải toàn bộ video: ${err instanceof Error ? err.message : String(err)}`
+      );
+    } finally {
+      setDownloadingAll(null);
+    }
   };
 
   const handleSendImageToVideo = (imageUrl: string, name: string) => {
@@ -1126,43 +1263,90 @@ export function App() {
 
           {/* Right Stage / Multi-thread Grid */}
           <div className="flex-1 min-w-0 w-full space-y-5">
-            {/* View Mode Toggle Bar */}
-            {jobs.length > 0 && (
-              <div className="flex items-center justify-between">
-                <div className="inline-flex items-center gap-1 rounded-full border border-white/12 bg-white/[0.04] p-1">
-                  <button
-                    type="button"
-                    onClick={() => setViewMode('stage')}
-                    className={`inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-medium transition-all cursor-pointer ${
-                      viewMode === 'stage'
-                        ? 'bg-white text-slate-950 shadow-sm'
-                        : 'text-slate-300 hover:text-white'
-                    }`}
-                  >
-                    <MonitorPlay className="h-3.5 w-3.5" />
-                    Sân khấu
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setViewMode('grid')}
-                    className={`inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-medium transition-all cursor-pointer ${
-                      viewMode === 'grid'
-                        ? 'bg-white text-slate-950 shadow-sm'
-                        : 'text-slate-300 hover:text-white'
-                    }`}
-                  >
-                    <LayoutGrid className="h-3.5 w-3.5" />
-                    Lưới đa luồng ({jobs.length})
-                  </button>
-                </div>
+            {/* View Mode + Auto-Clean Metadata + Download All Bar */}
+            <div className="flex flex-wrap items-center justify-between gap-2.5">
+              <div className="flex flex-wrap items-center gap-2">
+                {jobs.length > 0 && (
+                  <div className="inline-flex items-center gap-1 rounded-full border border-white/12 bg-white/[0.04] p-1">
+                    <button
+                      type="button"
+                      onClick={() => setViewMode('stage')}
+                      className={`inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-medium transition-all cursor-pointer ${
+                        viewMode === 'stage'
+                          ? 'bg-white text-slate-950 shadow-sm'
+                          : 'text-slate-300 hover:text-white'
+                      }`}
+                    >
+                      <MonitorPlay className="h-3.5 w-3.5" />
+                      Sân khấu
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setViewMode('grid')}
+                      className={`inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-medium transition-all cursor-pointer ${
+                        viewMode === 'grid'
+                          ? 'bg-white text-slate-950 shadow-sm'
+                          : 'text-slate-300 hover:text-white'
+                      }`}
+                    >
+                      <LayoutGrid className="h-3.5 w-3.5" />
+                      Lưới đa luồng ({jobs.length})
+                    </button>
+                  </div>
+                )}
 
+                <button
+                  type="button"
+                  onClick={() =>
+                    setConfig((prev) => ({
+                      ...prev,
+                      autoStripMetadata: prev.autoStripMetadata === false,
+                    }))
+                  }
+                  title="Tự động xóa các box metadata (udta, meta, uuid/XMP/C2PA) trong file MP4 ngay khi video hoàn tất"
+                  className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-[11px] font-medium transition-all cursor-pointer ${
+                    autoStripEnabled
+                      ? 'border-emerald-400/40 bg-emerald-500/15 text-emerald-200 shadow-[0_0_16px_rgba(52,211,153,0.18)]'
+                      : 'border-white/12 bg-white/[0.04] text-slate-400 hover:text-white'
+                  }`}
+                >
+                  <ShieldCheck className="h-3.5 w-3.5" />
+                  <span>Tự xóa metadata AI: {autoStripEnabled ? 'BẬT' : 'TẮT'}</span>
+                </button>
+              </div>
+
+              <div className="flex items-center gap-2.5">
                 {activeCount > 0 && (
                   <span className="text-xs font-mono text-sky-300">
-                    {activeCount} đang xử lý · {jobs.filter((j) => j.status === 'completed').length} hoàn tất
+                    {activeCount} đang chạy · {jobs.filter((j) => j.status === 'completed').length}{' '}
+                    xong
                   </span>
                 )}
+
+                {jobs.some((j) => j.status === 'completed') && (
+                  <button
+                    type="button"
+                    onClick={handleDownloadAllVideos}
+                    disabled={Boolean(downloadingAll)}
+                    className="led-cta inline-flex items-center gap-1.5 rounded-full px-4 py-1.5 text-xs font-semibold text-white disabled:opacity-60 transition-all cursor-pointer"
+                  >
+                    {downloadingAll ? (
+                      <>
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        <span>{downloadingAll}</span>
+                      </>
+                    ) : (
+                      <>
+                        <Download className="h-3.5 w-3.5" />
+                        <span>
+                          Tải toàn bộ ({jobs.filter((j) => j.status === 'completed').length} video .ZIP)
+                        </span>
+                      </>
+                    )}
+                  </button>
+                )}
               </div>
-            )}
+            </div>
 
             {viewMode === 'grid' && jobs.length > 0 ? (
               <BatchGridView

@@ -8,7 +8,7 @@ const app = express();
 const PORT = process.env.PORT || 3000;
 
 app.use((req, res, next) => {
-  if (req.url.startsWith('/api/meta/')) {
+  if (req.url.startsWith('/api/meta/') || req.url.startsWith('/api/proxy-media')) {
     handleMetaProxy(req, res, next);
   } else {
     next();

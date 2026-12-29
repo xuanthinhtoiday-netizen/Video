@@ -49,6 +49,54 @@ function sanitizeApiKey(rawKey) {
  */
 export async function handleMetaProxy(req, res, next) {
   const reqUrl = new URL(req.url || '/', 'http://localhost');
+
+  // Safe CORS-friendly media proxy for fetching completed MP4s for metadata cleaning & ZIP bundling
+  if (reqUrl.pathname === '/api/proxy-media') {
+    if (req.method === 'OPTIONS') {
+      res.statusCode = 204;
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
+      res.end();
+      return true;
+    }
+    const target = reqUrl.searchParams.get('url');
+    if (!target) {
+      sendJson(res, 400, { error: { message: 'Missing url parameter' } });
+      return true;
+    }
+    let parsedTarget;
+    try {
+      parsedTarget = new URL(target);
+      if (parsedTarget.protocol !== 'https:' && parsedTarget.protocol !== 'http:') {
+        throw new Error('Invalid protocol');
+      }
+    } catch {
+      sendJson(res, 400, { error: { message: 'Invalid target URL' } });
+      return true;
+    }
+
+    try {
+      const upstream = await fetch(parsedTarget.toString());
+      res.statusCode = upstream.status;
+      const ct = upstream.headers.get('content-type');
+      const cl = upstream.headers.get('content-length');
+      if (ct) res.setHeader('Content-Type', ct);
+      if (cl) res.setHeader('Content-Length', cl);
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      if (!upstream.body) {
+        res.end();
+        return true;
+      }
+      Readable.fromWeb(upstream.body).pipe(res);
+      return true;
+    } catch (err) {
+      sendJson(res, 502, {
+        error: { message: `Media proxy error: ${err instanceof Error ? err.message : String(err)}` },
+      });
+      return true;
+    }
+  }
+
   if (!reqUrl.pathname.startsWith('/api/meta/')) {
     if (typeof next === 'function') return next();
     return false;

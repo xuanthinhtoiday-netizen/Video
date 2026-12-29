@@ -532,6 +532,9 @@ export function buildVideoContentUrl(
   config: MuseApiConfig,
   options?: { download?: boolean }
 ): string {
+  if (job.cleanedBlobUrl) {
+    return job.cleanedBlobUrl;
+  }
   if (job.isDemo && job.demoVideoUrl) {
     return job.demoVideoUrl;
   }
@@ -547,6 +550,36 @@ export function buildVideoContentUrl(
     params.set('filename', `muse-${job.id.slice(0, 12)}.mp4`);
   }
   return `/api/meta/videos/${encodeURIComponent(job.id)}/content?${params.toString()}`;
+}
+
+/**
+ * Fetches the raw MP4 bytes of a completed job through same-origin proxy
+ * so browser CORS never blocks metadata scrubbing or ZIP bundling.
+ */
+export async function fetchJobVideoBuffer(
+  job: VideoJob,
+  config: MuseApiConfig
+): Promise<ArrayBuffer> {
+  let fetchUrl: string;
+  let headers: HeadersInit | undefined;
+
+  if (job.isDemo && job.demoVideoUrl) {
+    fetchUrl = `/api/proxy-media?url=${encodeURIComponent(job.demoVideoUrl)}`;
+  } else if (job.videoUrl) {
+    fetchUrl = `/api/proxy-media?url=${encodeURIComponent(job.videoUrl)}`;
+  } else {
+    const params = new URLSearchParams({
+      base_url: config.baseUrl.trim() || 'https://api.aimu.site/v1',
+    });
+    fetchUrl = `/api/meta/videos/${encodeURIComponent(job.id)}/content?${params.toString()}`;
+    headers = buildProxyHeaders(config);
+  }
+
+  const res = await fetch(fetchUrl, { headers });
+  if (!res.ok) {
+    throw new Error(`Không thể tải dữ liệu video (${res.status})`);
+  }
+  return res.arrayBuffer();
 }
 
 function normalizeStatus(raw: unknown): VideoJob['status'] {

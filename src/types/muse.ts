@@ -15,6 +15,7 @@ export interface MuseApiConfig {
   imageModel: string;
   protocol: VideoProtocol;
   availableModels?: string[];
+  autoStripMetadata?: boolean;
   demoMode: boolean;
 }
 
@@ -66,6 +67,9 @@ export interface VideoJob {
   batchId?: string;
   previousVideoId?: string;
   videoUrl?: string;
+  cleanedBlobUrl?: string;
+  metadataStatus?: 'pending' | 'cleaning' | 'cleaned' | 'failed';
+  removedMetadataBoxes?: string[];
   statusPath?: string;
   error?: string;
   isDemo?: boolean;
@@ -103,5 +107,6 @@ export const DEFAULT_CONFIG: MuseApiConfig = {
   imageModel: 'muse-image',
   protocol: 'auto',
   availableModels: ['muse-video', 'muse-video-2.0', 'muse-image', 'muse-image-2.0'],
+  autoStripMetadata: true,
   demoMode: false,
 };

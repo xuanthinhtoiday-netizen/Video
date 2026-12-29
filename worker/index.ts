@@ -146,9 +146,64 @@ async function handleMetaProxy(request: Request): Promise<Response> {
   }
 }
 
+async function handleMediaProxy(request: Request): Promise<Response> {
+  if (request.method === 'OPTIONS') {
+    return new Response(null, {
+      status: 204,
+      headers: {
+        'Access-Control-Allow-Origin': '*',
+        'Access-Control-Allow-Methods': 'GET, OPTIONS',
+      },
+    });
+  }
+
+  const reqUrl = new URL(request.url);
+  const target = reqUrl.searchParams.get('url');
+  if (!target) {
+    return jsonResponse({ error: { message: 'Missing url parameter' } }, 400);
+  }
+
+  let parsedTarget: URL;
+  try {
+    parsedTarget = new URL(target);
+    if (parsedTarget.protocol !== 'https:' && parsedTarget.protocol !== 'http:') {
+      throw new Error('Invalid protocol');
+    }
+  } catch {
+    return jsonResponse({ error: { message: 'Invalid target URL' } }, 400);
+  }
+
+  try {
+    const upstream = await fetch(parsedTarget.toString());
+    const headers = new Headers();
+    const ct = upstream.headers.get('content-type');
+    const cl = upstream.headers.get('content-length');
+    if (ct) headers.set('Content-Type', ct);
+    if (cl) headers.set('Content-Length', cl);
+    headers.set('Access-Control-Allow-Origin', '*');
+
+    return new Response(upstream.body, {
+      status: upstream.status,
+      headers,
+    });
+  } catch (err) {
+    return jsonResponse(
+      {
+        error: {
+          message: `Media proxy error: ${err instanceof Error ? err.message : String(err)}`,
+        },
+      },
+      502
+    );
+  }
+}
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
+    if (url.pathname === '/api/proxy-media') {
+      return handleMediaProxy(request);
+    }
     if (url.pathname.startsWith('/api/meta/')) {
       return handleMetaProxy(request);
     }

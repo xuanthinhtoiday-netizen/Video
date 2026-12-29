@@ -8,6 +8,7 @@ import {
   Check,
   ArrowRight,
   Code2,
+  ShieldCheck,
 } from 'lucide-react';
 import type { MuseApiConfig, VideoJob } from '../types/muse';
 import { buildVideoContentUrl } from '../services/museApi';
@@ -138,6 +139,25 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
           {job.isDemo && (
             <span className="rounded-full border border-amber-400/35 bg-amber-400/15 px-2 py-0.5 text-[10px] tracking-wider text-amber-200">
               DEMO
+            </span>
+          )}
+          {job.status === 'completed' && job.metadataStatus === 'cleaning' && (
+            <span className="inline-flex items-center gap-1 rounded-full border border-sky-400/35 bg-sky-400/15 px-2 py-0.5 text-[10px] font-medium text-sky-200">
+              <Loader2 className="h-2.5 w-2.5 animate-spin" />
+              Đang xóa metadata...
+            </span>
+          )}
+          {job.status === 'completed' && job.metadataStatus === 'cleaned' && (
+            <span
+              title={
+                job.removedMetadataBoxes?.length
+                  ? `Đã xóa box metadata: ${job.removedMetadataBoxes.join(', ')}`
+                  : 'File MP4 đã sạch metadata container'
+              }
+              className="inline-flex items-center gap-1 rounded-full border border-emerald-400/35 bg-emerald-400/15 px-2 py-0.5 text-[10px] font-medium text-emerald-200"
+            >
+              <ShieldCheck className="h-3 w-3" />
+              Đã xóa metadata
             </span>
           )}
         </div>

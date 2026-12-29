@@ -6,6 +6,7 @@ import {
   Maximize2,
   RefreshCw,
   Trash2,
+  ShieldCheck,
 } from 'lucide-react';
 import type { MuseApiConfig, VideoJob } from '../types/muse';
 import { buildVideoContentUrl } from '../services/museApi';
@@ -114,6 +115,21 @@ export const BatchGridView: React.FC<BatchGridViewProps> = ({
                 <span>
                   {job.ratio} · {job.duration}s
                 </span>
+                {job.status === 'completed' && job.metadataStatus === 'cleaning' && (
+                  <Loader2 className="h-2.5 w-2.5 animate-spin text-sky-300 ml-0.5" />
+                )}
+                {job.status === 'completed' && job.metadataStatus === 'cleaned' && (
+                  <span
+                    title={
+                      job.removedMetadataBoxes?.length
+                        ? `Đã xóa metadata: ${job.removedMetadataBoxes.join(', ')}`
+                        : 'Đã xóa metadata container'
+                    }
+                    className="inline-flex items-center text-emerald-300 ml-0.5"
+                  >
+                    <ShieldCheck className="h-3 w-3" />
+                  </span>
+                )}
               </div>
 
               {/* Top-right quick actions */}
