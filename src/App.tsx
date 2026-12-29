@@ -12,14 +12,17 @@ import {
   MonitorPlay,
   Type,
   Wand2,
+  Image as ImageIcon,
 } from 'lucide-react';
 import {
   ASPECT_RATIO_OPTIONS,
   DEFAULT_CONFIG,
   type AspectRatio,
   type GenerationMode,
+  type ImageJob,
   type MuseApiConfig,
   type ReferenceImage,
+  type StudioTab,
   type VideoJob,
 } from './types/muse';
 import {
@@ -33,6 +36,7 @@ import { ImageUploader } from './components/ImageUploader';
 import { VideoPreview } from './components/VideoPreview';
 import { JobHistory } from './components/JobHistory';
 import { BatchGridView } from './components/BatchGridView';
+import { ImageStudio } from './components/ImageStudio';
 
 const STORAGE_CONFIG_KEY = 'muse_studio_api_config_v1';
 const STORAGE_JOBS_KEY = 'muse_studio_jobs_v1';
@@ -69,6 +73,9 @@ function loadSavedJobs(): VideoJob[] {
 export function App() {
   const [config, setConfig] = useState<MuseApiConfig>(loadSavedConfig);
   const [settingsOpen, setSettingsOpen] = useState(false);
+
+  const [activeStudio, setActiveStudio] = useState<StudioTab>('video');
+  const [imageJobs, setImageJobs] = useState<ImageJob[]>([]);
 
   const [generationMode, setGenerationMode] = useState<GenerationMode>('text');
   const [textBatchByLine, setTextBatchByLine] = useState<boolean>(false);
@@ -681,6 +688,22 @@ export function App() {
     });
   };
 
+  const handleSendImageToVideo = (imageUrl: string, name: string) => {
+    setImages((prev) => [
+      ...prev,
+      {
+        id: `from_img_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        source: 'url',
+        name,
+        previewUrl: imageUrl,
+        externalUrl: imageUrl,
+        uploadStatus: 'uploaded',
+      },
+    ]);
+    setGenerationMode('batch');
+    setActiveStudio('video');
+  };
+
   const hasApiKey = Boolean(config.apiKey.trim());
 
   return (
@@ -697,12 +720,42 @@ export function App() {
 
       {/* Luminous Frosted Top Bar */}
       <header className="sticky top-0 z-30 border-b border-white/[0.1] bg-[#0f131f]/75 backdrop-blur-2xl">
-        <div className="mx-auto flex h-16 max-w-[1400px] items-center justify-between px-5 sm:px-8">
+        <div className="mx-auto flex h-16 max-w-[1400px] items-center justify-between gap-4 px-5 sm:px-8">
           <div className="flex items-center gap-3">
             <span className="h-2.5 w-2.5 rounded-full bg-sky-400 shadow-[0_0_12px_rgba(56,189,248,0.95)]" />
             <span className="text-[14px] font-semibold tracking-[0.26em] text-white">MUSE</span>
-            <span className="h-3.5 w-px bg-white/20" />
-            <span className="font-mono text-[11px] text-sky-200/80">{config.model}</span>
+            <span className="hidden md:inline-block h-3.5 w-px bg-white/20" />
+            <span className="hidden md:inline-block font-mono text-[11px] text-sky-200/80">
+              {activeStudio === 'image' ? config.imageModel : config.model}
+            </span>
+          </div>
+
+          {/* Center Studio Switcher: Video Studio | Image Studio */}
+          <div className="inline-flex items-center gap-1 rounded-full border border-white/15 bg-white/[0.05] p-1">
+            <button
+              type="button"
+              onClick={() => setActiveStudio('video')}
+              className={`inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-semibold transition-all cursor-pointer ${
+                activeStudio === 'video'
+                  ? 'bg-white text-slate-950 shadow-[0_0_16px_rgba(56,189,248,0.55)]'
+                  : 'text-slate-300 hover:text-white'
+              }`}
+            >
+              <Film className="h-3.5 w-3.5" />
+              <span>Tạo Video</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveStudio('image')}
+              className={`inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-semibold transition-all cursor-pointer ${
+                activeStudio === 'image'
+                  ? 'bg-white text-slate-950 shadow-[0_0_16px_rgba(232,121,249,0.55)]'
+                  : 'text-slate-300 hover:text-white'
+              }`}
+            >
+              <ImageIcon className="h-3.5 w-3.5" />
+              <span>Tạo Ảnh (2 Tham chiếu)</span>
+            </button>
           </div>
 
           <div className="flex items-center gap-3">
@@ -737,6 +790,17 @@ export function App() {
 
       {/* Main Studio Workspace */}
       <main className="relative z-10 mx-auto w-full max-w-[1400px] flex-1 px-5 sm:px-8 py-7">
+        {activeStudio === 'image' ? (
+          <ImageStudio
+            config={config}
+            jobs={imageJobs}
+            onChangeJobs={setImageJobs}
+            onUpdateImageModel={(imageModel) => setConfig((prev) => ({ ...prev, imageModel }))}
+            onOpenSettings={() => setSettingsOpen(true)}
+            onSendImageToVideo={handleSendImageToVideo}
+          />
+        ) : (
+          <>
         {errorBanner && (
           <div className="mb-6 flex items-center justify-between gap-3 rounded-2xl border border-rose-400/35 bg-rose-500/15 px-4 py-3 text-xs text-rose-100 shadow-[0_0_24px_rgba(244,63,94,0.2)]">
             <div className="flex items-center gap-2.5">
@@ -1147,6 +1211,8 @@ export function App() {
             )}
           </div>
         </div>
+          </>
+        )}
       </main>
 
       <ApiSettingsModal

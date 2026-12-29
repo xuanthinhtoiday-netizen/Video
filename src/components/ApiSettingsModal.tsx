@@ -46,15 +46,21 @@ export const ApiSettingsModal: React.FC<ApiSettingsModalProps> = ({
     const result = await testApiConnection(draft);
     setTestResult({ ok: result.ok, message: result.message });
     if (result.ok && result.models && result.models.length > 0) {
-      const preferred =
+      const preferredVideo =
         result.models.find((m) => m.toLowerCase().includes('muse-video')) ||
         result.models.find((m) => m.toLowerCase().includes('video')) ||
         draft.model ||
         result.models[0];
+      const preferredImage =
+        result.models.find((m) => m.toLowerCase().includes('muse-image')) ||
+        result.models.find((m) => m.toLowerCase().includes('image')) ||
+        draft.imageModel ||
+        'muse-image';
       setDraft((prev) => ({
         ...prev,
         availableModels: result.models,
-        model: result.models!.includes(prev.model) ? prev.model : preferred,
+        model: result.models!.includes(prev.model) ? prev.model : preferredVideo,
+        imageModel: result.models!.includes(prev.imageModel) ? prev.imageModel : preferredImage,
       }));
     }
     setTesting(false);
@@ -66,6 +72,7 @@ export const ApiSettingsModal: React.FC<ApiSettingsModalProps> = ({
       apiKey: draft.apiKey.trim(),
       baseUrl: draft.baseUrl.trim() || DEFAULT_CONFIG.baseUrl,
       model: draft.model.trim() || DEFAULT_CONFIG.model,
+      imageModel: draft.imageModel?.trim() || DEFAULT_CONFIG.imageModel,
       protocol: draft.protocol || 'auto',
       availableModels: draft.availableModels,
       demoMode: draft.demoMode,

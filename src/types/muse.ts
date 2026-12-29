@@ -4,13 +4,36 @@ export type VideoProtocol = 'auto' | 'openai_videos' | 'generations' | 'chat_pro
 
 export type GenerationMode = 'text' | 'batch' | 'single';
 
+export type StudioTab = 'video' | 'image';
+
+export type ImagePairingMode = 'cross' | 'zip';
+
 export interface MuseApiConfig {
   apiKey: string;
   baseUrl: string;
   model: string;
+  imageModel: string;
   protocol: VideoProtocol;
   availableModels?: string[];
   demoMode: boolean;
+}
+
+export interface ImageJob {
+  id: string;
+  prompt: string;
+  model: string;
+  ratio: AspectRatio;
+  status: 'queued' | 'in_progress' | 'completed' | 'failed';
+  createdAt: number;
+  updatedAt: number;
+  ref1Thumb: string;
+  ref1Name: string;
+  ref2Thumb: string;
+  ref2Name: string;
+  outputUrl?: string;
+  error?: string;
+  isDemo?: boolean;
+  rawResponse?: unknown;
 }
 
 export interface ReferenceImage {
@@ -77,7 +100,8 @@ export const DEFAULT_CONFIG: MuseApiConfig = {
   apiKey: '',
   baseUrl: 'https://api.aimu.site/v1',
   model: 'muse-video',
+  imageModel: 'muse-image',
   protocol: 'auto',
-  availableModels: ['muse-video', 'muse-video-2.0'],
+  availableModels: ['muse-video', 'muse-video-2.0', 'muse-image', 'muse-image-2.0'],
   demoMode: false,
 };
