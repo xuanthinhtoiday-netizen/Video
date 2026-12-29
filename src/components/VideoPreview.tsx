@@ -9,6 +9,7 @@ import {
   ArrowRight,
   Code2,
   ShieldCheck,
+  Sparkles,
 } from 'lucide-react';
 import type { MuseApiConfig, VideoJob } from '../types/muse';
 import { buildVideoContentUrl } from '../services/museApi';
@@ -158,6 +159,18 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
             >
               <ShieldCheck className="h-3 w-3" />
               Đã xóa metadata
+            </span>
+          )}
+          {job.status === 'completed' && job.upscaleStatus === 'upscaling' && (
+            <span className="inline-flex items-center gap-1 rounded-full border border-fuchsia-400/40 bg-fuchsia-500/15 px-2 py-0.5 text-[10px] font-medium text-fuchsia-200">
+              <Loader2 className="h-2.5 w-2.5 animate-spin" />
+              Nâng cấp {job.upscaleProgress ?? 0}%
+            </span>
+          )}
+          {job.status === 'completed' && job.upscaleStatus === 'upscaled' && job.upscaledResolution && (
+            <span className="inline-flex items-center gap-1 rounded-full border border-violet-400/45 bg-violet-500/20 px-2 py-0.5 text-[10px] font-mono font-semibold text-violet-100 shadow-[0_0_12px_rgba(139,92,246,0.35)]">
+              <Sparkles className="h-2.5 w-2.5 text-fuchsia-300" />
+              {job.upscaledResolution}
             </span>
           )}
         </div>
