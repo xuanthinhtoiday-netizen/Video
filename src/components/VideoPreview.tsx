@@ -56,9 +56,14 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
   const [now, setNow] = useState(Date.now());
   const [copiedId, setCopiedId] = useState(false);
   const [showRaw, setShowRaw] = useState(false);
+  const [preferOriginal, setPreferOriginal] = useState(false);
 
   const isActive =
     job?.status === 'uploading' || job?.status === 'queued' || job?.status === 'in_progress';
+
+  useEffect(() => {
+    setPreferOriginal(false);
+  }, [job?.id]);
 
   useEffect(() => {
     if (!isActive) return;
@@ -116,9 +121,13 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
     );
   }
 
-  const streamUrl = job.status === 'completed' ? buildVideoContentUrl(job, config) : '';
+  const effectiveJob =
+    preferOriginal && job.upscaledBlobUrl ? { ...job, upscaledBlobUrl: undefined } : job;
+  const streamUrl = job.status === 'completed' ? buildVideoContentUrl(effectiveJob, config) : '';
   const downloadUrl =
-    job.status === 'completed' ? buildVideoContentUrl(job, config, { download: true }) : '';
+    job.status === 'completed'
+      ? buildVideoContentUrl(effectiveJob, config, { download: true })
+      : '';
 
   return (
     <div className="led-card flex flex-col rounded-3xl overflow-hidden">
@@ -168,10 +177,19 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
             </span>
           )}
           {job.status === 'completed' && job.upscaleStatus === 'upscaled' && job.upscaledResolution && (
-            <span className="inline-flex items-center gap-1 rounded-full border border-violet-400/45 bg-violet-500/20 px-2 py-0.5 text-[10px] font-mono font-semibold text-violet-100 shadow-[0_0_12px_rgba(139,92,246,0.35)]">
+            <button
+              type="button"
+              onClick={() => setPreferOriginal((v) => !v)}
+              title="Click để so sánh giữa bản gốc 720p và bản đã nâng cấp"
+              className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-mono font-semibold transition-all cursor-pointer ${
+                preferOriginal
+                  ? 'border-white/20 bg-white/10 text-slate-200'
+                  : 'border-violet-400/45 bg-violet-500/20 text-violet-100 shadow-[0_0_12px_rgba(139,92,246,0.35)]'
+              }`}
+            >
               <Sparkles className="h-2.5 w-2.5 text-fuchsia-300" />
-              {job.upscaledResolution}
-            </span>
+              {preferOriginal ? 'Đang xem bản gốc 720p' : job.upscaledResolution}
+            </button>
           )}
         </div>
 

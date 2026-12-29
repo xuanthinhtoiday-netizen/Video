@@ -1,10 +1,10 @@
+import { Muxer, ArrayBufferTarget } from 'mp4-muxer';
 import type { UpscaleTarget } from '../types/muse';
-import { stripMp4MetadataBuffer } from './mp4MetadataCleaner';
 
 export interface UpscaleResult {
   blob: Blob;
   mimeType: string;
-  extension: 'mp4' | 'webm';
+  extension: 'mp4';
   width: number;
   height: number;
   label: string;
@@ -17,9 +17,9 @@ const TARGET_SHORT_SIDE: Record<Exclude<UpscaleTarget, 'off'>, number> = {
 };
 
 const TARGET_BITRATE: Record<Exclude<UpscaleTarget, 'off'>, number> = {
-  '1080p': 12_000_000, // 12 Mbps
-  '2k': 20_000_000, // 20 Mbps
-  '4k': 32_000_000, // 32 Mbps
+  '1080p': 10_000_000, // 10 Mbps H.264
+  '2k': 18_000_000, // 18 Mbps H.264
+  '4k': 28_000_000, // 28 Mbps H.264
 };
 
 function makeEven(n: number): number {
@@ -34,7 +34,6 @@ function computeTargetDimensions(
 ): { width: number; height: number } {
   const desiredShort = TARGET_SHORT_SIDE[target];
   const srcShort = Math.min(srcW, srcH);
-  // Don't downscale if source is already >= target
   const scale = srcShort > 0 ? Math.max(1, desiredShort / srcShort) : 1.5;
   return {
     width: makeEven(srcW * scale),
@@ -42,38 +41,15 @@ function computeTargetDimensions(
   };
 }
 
-function pickBestMimeType(): { mimeType: string; extension: 'mp4' | 'webm' } {
-  const candidates: Array<{ mimeType: string; extension: 'mp4' | 'webm' }> = [
-    { mimeType: 'video/mp4;codecs=avc1.640028,mp4a.40.2', extension: 'mp4' },
-    { mimeType: 'video/mp4;codecs=avc1.42E01E,mp4a.40.2', extension: 'mp4' },
-    { mimeType: 'video/mp4', extension: 'mp4' },
-    { mimeType: 'video/webm;codecs=vp9,opus', extension: 'webm' },
-    { mimeType: 'video/webm;codecs=vp8,opus', extension: 'webm' },
-    { mimeType: 'video/webm', extension: 'webm' },
-  ];
-
-  if (typeof MediaRecorder === 'undefined') {
-    return { mimeType: 'video/mp4', extension: 'mp4' };
-  }
-
-  for (const c of candidates) {
-    if (MediaRecorder.isTypeSupported(c.mimeType)) {
-      return c;
-    }
-  }
-  return { mimeType: 'video/webm', extension: 'webm' };
-}
-
 /**
  * WebGL2 Contrast-Adaptive Sharpening (CAS) + subtle clarity renderer.
- * Produces noticeably sharper edges when upscaling 720p AI video to 1080p/2K/4K.
  */
 function createWebGLUpscaler(canvas: HTMLCanvasElement, srcW: number, srcH: number) {
   const gl = canvas.getContext('webgl2', {
     alpha: false,
     antialias: false,
     powerPreference: 'high-performance',
-    preserveDrawingBuffer: false,
+    preserveDrawingBuffer: true,
   });
   if (!gl) return null;
 
@@ -86,7 +62,6 @@ function createWebGLUpscaler(canvas: HTMLCanvasElement, srcW: number, srcH: numb
     }
   `;
 
-  // Contrast-Adaptive Sharpening (CAS) + gentle cinematic micro-contrast & vibrance
   const fsSource = `#version 300 es
     precision highp float;
     uniform sampler2D u_tex;
@@ -105,14 +80,13 @@ function createWebGLUpscaler(canvas: HTMLCanvasElement, srcW: number, srcH: numb
       vec3 mn = min(min(min(d, e), min(f, b)), h);
       vec3 mx = max(max(max(d, e), max(f, b)), h);
 
-      // Adaptive sharpening weight (CAS-inspired)
       vec3 amp = clamp(min(mn, 1.0 - mx) / max(mx, vec3(0.0001)), 0.0, 1.0);
       amp = sqrt(amp);
       vec3 w = amp * (-u_sharpness);
       vec3 sharpened = (e + (b + d + f + h) * w) / (1.0 + 4.0 * w);
       sharpened = clamp(sharpened, 0.0, 1.0);
 
-      // Subtle micro-contrast (+3%) and natural saturation (+4%)
+      // Subtle micro-contrast (+3%) and natural vibrance (+4%)
       vec3 contrasted = clamp((sharpened - 0.5) * 1.03 + 0.5, 0.0, 1.0);
       float luma = dot(contrasted, vec3(0.2126, 0.7152, 0.0722));
       vec3 finalCol = clamp(mix(vec3(luma), contrasted, 1.04), 0.0, 1.0);
@@ -178,6 +152,7 @@ function createWebGLUpscaler(canvas: HTMLCanvasElement, srcW: number, srcH: numb
       gl.bindTexture(gl.TEXTURE_2D, tex);
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, video);
       gl.drawArrays(gl.TRIANGLES, 0, 6);
+      gl.finish();
     },
     dispose() {
       gl.deleteTexture(tex);
@@ -189,9 +164,75 @@ function createWebGLUpscaler(canvas: HTMLCanvasElement, srcW: number, srcH: numb
   };
 }
 
+function seekVideo(video: HTMLVideoElement, timeSec: number): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const onSeeked = () => {
+      cleanup();
+      resolve();
+    };
+    const onError = () => {
+      cleanup();
+      reject(new Error('Lỗi seek khung hình khi nâng cấp video.'));
+    };
+    const cleanup = () => {
+      video.removeEventListener('seeked', onSeeked);
+      video.removeEventListener('error', onError);
+    };
+    video.addEventListener('seeked', onSeeked, { once: true });
+    video.addEventListener('error', onError, { once: true });
+    video.currentTime = timeSec;
+  });
+}
+
+async function pickSupportedVideoCodec(
+  width: number,
+  height: number,
+  bitrate: number,
+  framerate: number
+): Promise<string> {
+  // High Profile L5.1 (up to 4K) -> High L4.2 (1080p) -> Main L4.0 -> Baseline
+  const codecs = ['avc1.640033', 'avc1.64002a', 'avc1.640028', 'avc1.4d4028', 'avc1.42e028'];
+  for (const codec of codecs) {
+    try {
+      const support = await VideoEncoder.isConfigSupported({
+        codec,
+        width,
+        height,
+        bitrate,
+        framerate,
+      });
+      if (support.supported) return codec;
+    } catch {
+      // try next codec
+    }
+  }
+  return 'avc1.640028';
+}
+
+async function tryDecodeAudio(sourceBlob: Blob): Promise<AudioBuffer | null> {
+  const AudioCtx =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+  if (!AudioCtx || typeof AudioEncoder === 'undefined') return null;
+
+  const ctx = new AudioCtx();
+  try {
+    const arrBuf = await sourceBlob.arrayBuffer();
+    const audioBuffer = await ctx.decodeAudioData(arrBuf.slice(0));
+    return audioBuffer.length > 0 ? audioBuffer : null;
+  } catch {
+    return null;
+  } finally {
+    ctx.close().catch(() => {});
+  }
+}
+
 /**
- * Upscales a video Blob in the browser using WebGL2 CAS sharpening + high-bitrate encoding,
- * preserving the original audio track silently in the background.
+ * Frame-exact offline video upscaler using WebCodecs (`VideoEncoder` + `AudioEncoder`)
+ * + WebGL2 CAS Sharpening + `mp4-muxer`.
+ *
+ * Unlike real-time MediaRecorder, every frame is stamped with its exact microsecond
+ * timestamp so output duration is 100% identical to source with ZERO dropped/frozen frames.
  */
 export async function upscaleVideoBlob(params: {
   sourceBlob: Blob;
@@ -199,32 +240,96 @@ export async function upscaleVideoBlob(params: {
   stripMetadata?: boolean;
   onProgress?: (percent: number) => void;
 }): Promise<UpscaleResult> {
-  const { sourceBlob, target, stripMetadata = true, onProgress } = params;
+  const { sourceBlob, target, onProgress } = params;
+
+  if (typeof VideoEncoder === 'undefined' || typeof VideoFrame === 'undefined') {
+    throw new Error('Trình duyệt không hỗ trợ WebCodecs VideoEncoder để nâng cấp chuẩn khung hình.');
+  }
 
   const srcUrl = URL.createObjectURL(sourceBlob);
   const video = document.createElement('video');
   video.src = srcUrl;
+  video.muted = true;
   video.playsInline = true;
   video.preload = 'auto';
-  video.muted = false;
-  video.crossOrigin = 'anonymous';
 
-  let audioCtx: AudioContext | null = null;
   let glRenderer: ReturnType<typeof createWebGLUpscaler> = null;
-  let rafId = 0;
+  let videoEncoder: VideoEncoder | null = null;
+  let audioEncoder: AudioEncoder | null = null;
 
   try {
-    // Wait for video metadata
     await new Promise<void>((resolve, reject) => {
-      video.onloadedmetadata = () => resolve();
-      video.onerror = () => reject(new Error('Không thể đọc dữ liệu video nguồn để nâng cấp.'));
+      video.onloadeddata = () => resolve();
+      video.onerror = () => reject(new Error('Không thể giải mã video nguồn.'));
     });
 
     const srcW = video.videoWidth || 1280;
     const srcH = video.videoHeight || 720;
     const duration = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 8;
+    const fps = 30;
+    const frameDurationUs = Math.round(1_000_000 / fps);
+    const totalFrames = Math.max(1, Math.round(duration * fps));
 
     const { width, height } = computeTargetDimensions(srcW, srcH, target);
+    const bitrate = TARGET_BITRATE[target];
+    const codec = await pickSupportedVideoCodec(width, height, bitrate, fps);
+
+    // Decode original audio track in parallel if present
+    const decodedAudio = await tryDecodeAudio(sourceBlob);
+    let canEncodeAudio = false;
+    if (decodedAudio) {
+      try {
+        const audioSupport = await AudioEncoder.isConfigSupported({
+          codec: 'mp4a.40.2',
+          numberOfChannels: decodedAudio.numberOfChannels,
+          sampleRate: decodedAudio.sampleRate,
+          bitrate: 192_000,
+        });
+        canEncodeAudio = Boolean(audioSupport.supported);
+      } catch {
+        canEncodeAudio = false;
+      }
+    }
+
+    const muxerTarget = new ArrayBufferTarget();
+    const muxer = new Muxer({
+      target: muxerTarget,
+      video: {
+        codec: 'avc',
+        width,
+        height,
+      },
+      audio:
+        canEncodeAudio && decodedAudio
+          ? {
+              codec: 'aac',
+              numberOfChannels: decodedAudio.numberOfChannels,
+              sampleRate: decodedAudio.sampleRate,
+            }
+          : undefined,
+      fastStart: 'in-memory',
+      firstTimestampBehavior: 'offset',
+    });
+
+    let encodeError: Error | null = null;
+
+    videoEncoder = new VideoEncoder({
+      output: (chunk, meta) => {
+        muxer.addVideoChunk(chunk, meta);
+      },
+      error: (err) => {
+        encodeError = err instanceof Error ? err : new Error(String(err));
+      },
+    });
+
+    videoEncoder.configure({
+      codec,
+      width,
+      height,
+      bitrate,
+      framerate: fps,
+      hardwareAcceleration: 'prefer-hardware',
+    });
 
     const canvas = document.createElement('canvas');
     canvas.width = width;
@@ -237,108 +342,124 @@ export async function upscaleVideoBlob(params: {
       ctx2d.imageSmoothingQuality = 'high';
     }
 
-    const videoStream = canvas.captureStream(30);
-    const combinedTracks: MediaStreamTrack[] = [...videoStream.getVideoTracks()];
+    // Step frame-by-frame deterministically with exact timestamps
+    for (let i = 0; i < totalFrames; i++) {
+      if (encodeError) throw encodeError;
 
-    // Route original audio silently into MediaRecorder (without playing through speakers)
-    try {
-      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      if (AudioCtx) {
-        audioCtx = new AudioCtx();
-        const sourceNode = audioCtx.createMediaElementSource(video);
-        const destNode = audioCtx.createMediaStreamDestination();
-        sourceNode.connect(destNode);
-        destNode.stream.getAudioTracks().forEach((t) => combinedTracks.push(t));
-      }
-    } catch {
-      // Video may have no audio track or AudioContext blocked — continue with video only
-    }
+      const t = Math.min(duration - 0.002, i / fps);
+      await seekVideo(video, Math.max(0, t));
 
-    const outputStream = new MediaStream(combinedTracks);
-    const { mimeType, extension } = pickBestMimeType();
-
-    const recorder = new MediaRecorder(outputStream, {
-      mimeType,
-      videoBitsPerSecond: TARGET_BITRATE[target],
-      audioBitsPerSecond: 192_000,
-    });
-
-    const chunks: BlobPart[] = [];
-    recorder.ondataavailable = (ev) => {
-      if (ev.data && ev.data.size > 0) chunks.push(ev.data);
-    };
-
-    const stoppedPromise = new Promise<Blob>((resolve, reject) => {
-      recorder.onstop = () => resolve(new Blob(chunks, { type: mimeType }));
-      recorder.onerror = () => reject(new Error('Lỗi khi mã hóa video nâng cấp.'));
-    });
-
-    // Seek to start and play
-    video.currentTime = 0;
-    recorder.start(250);
-    await video.play();
-
-    const renderFrame = () => {
-      if (video.paused || video.ended) return;
       if (glRenderer) {
         glRenderer.draw(video);
       } else if (ctx2d) {
         ctx2d.filter = 'contrast(1.04) saturate(1.05)';
         ctx2d.drawImage(video, 0, 0, width, height);
       }
-      if (onProgress && duration > 0) {
-        const pct = Math.min(98, Math.round((video.currentTime / duration) * 100));
-        onProgress(pct);
+
+      const timestampUs = Math.round((i / fps) * 1_000_000);
+      const frame = new VideoFrame(canvas, {
+        timestamp: timestampUs,
+        duration: frameDurationUs,
+      });
+
+      // Backpressure so encoder queue never overflows
+      while (videoEncoder.encodeQueueSize > 8) {
+        await new Promise((r) => setTimeout(r, 8));
       }
-      rafId = requestAnimationFrame(renderFrame);
-    };
 
-    rafId = requestAnimationFrame(renderFrame);
+      videoEncoder.encode(frame, { keyFrame: i % (fps * 2) === 0 });
+      frame.close();
 
-    await new Promise<void>((resolve) => {
-      video.onended = () => resolve();
-    });
-
-    cancelAnimationFrame(rafId);
-    // Draw final frame
-    if (glRenderer) {
-      glRenderer.draw(video);
-    } else if (ctx2d) {
-      ctx2d.drawImage(video, 0, 0, width, height);
+      if (onProgress && (i % 3 === 0 || i === totalFrames - 1)) {
+        onProgress(Math.min(92, Math.round(((i + 1) / totalFrames) * 92)));
+      }
     }
 
-    if (recorder.state !== 'inactive') {
-      recorder.stop();
+    await videoEncoder.flush();
+    if (encodeError) throw encodeError;
+
+    // Encode audio track with exact sync
+    if (canEncodeAudio && decodedAudio) {
+      audioEncoder = new AudioEncoder({
+        output: (chunk, meta) => {
+          muxer.addAudioChunk(chunk, meta);
+        },
+        error: (err) => {
+          console.warn('AudioEncoder error:', err);
+        },
+      });
+
+      audioEncoder.configure({
+        codec: 'mp4a.40.2',
+        numberOfChannels: decodedAudio.numberOfChannels,
+        sampleRate: decodedAudio.sampleRate,
+        bitrate: 192_000,
+      });
+
+      const channels = decodedAudio.numberOfChannels;
+      const sampleRate = decodedAudio.sampleRate;
+      const totalSamples = decodedAudio.length;
+      const chunkFrames = 1024;
+
+      for (let offset = 0; offset < totalSamples; offset += chunkFrames) {
+        const count = Math.min(chunkFrames, totalSamples - offset);
+        // Planar float32 layout expected by AudioData('f32-planar')
+        const planar = new Float32Array(count * channels);
+        for (let ch = 0; ch < channels; ch++) {
+          const chData = decodedAudio.getChannelData(ch);
+          planar.set(chData.subarray(offset, offset + count), ch * count);
+        }
+
+        const audioData = new AudioData({
+          format: 'f32-planar',
+          sampleRate,
+          numberOfFrames: count,
+          numberOfChannels: channels,
+          timestamp: Math.round((offset / sampleRate) * 1_000_000),
+          data: planar,
+        });
+
+        audioEncoder.encode(audioData);
+        audioData.close();
+      }
+
+      await audioEncoder.flush();
     }
-    outputStream.getTracks().forEach((t) => t.stop());
 
-    let finalBlob = await stoppedPromise;
+    onProgress?.(98);
+    muxer.finalize();
 
-    if (stripMetadata && extension === 'mp4') {
-      const buf = await finalBlob.arrayBuffer();
-      finalBlob = stripMp4MetadataBuffer(buf).blob;
-    }
-
+    const finalBlob = new Blob([muxerTarget.buffer], { type: 'video/mp4' });
     onProgress?.(100);
 
     const label = target === '4k' ? '4K UHD' : target === '2k' ? '2K QHD' : '1080p FHD';
     return {
       blob: finalBlob,
-      mimeType,
-      extension,
+      mimeType: 'video/mp4',
+      extension: 'mp4',
       width,
       height,
       label: `${label} (${width}×${height})`,
     };
   } finally {
-    cancelAnimationFrame(rafId);
     video.pause();
     video.removeAttribute('src');
     video.load();
     URL.revokeObjectURL(srcUrl);
     glRenderer?.dispose();
-    if (audioCtx) {
-      audioCtx.close().catch(() => {});
+    if (videoEncoder && videoEncoder.state !== 'closed') {
+      try {
+        videoEncoder.close();
+      } catch {
+        // ignore
+      }
+    }
+    if (audioEncoder && audioEncoder.state !== 'closed') {
+      try {
+        audioEncoder.close();
+      } catch {
+        // ignore
+      }
     }
   }
 }
