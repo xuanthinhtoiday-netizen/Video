@@ -10,6 +10,8 @@ import {
   Film,
   LayoutGrid,
   MonitorPlay,
+  Type,
+  Wand2,
 } from 'lucide-react';
 import {
   ASPECT_RATIO_OPTIONS,
@@ -34,6 +36,14 @@ import { BatchGridView } from './components/BatchGridView';
 
 const STORAGE_CONFIG_KEY = 'muse_studio_api_config_v1';
 const STORAGE_JOBS_KEY = 'muse_studio_jobs_v1';
+
+const TEXT_STYLE_CHIPS = [
+  { label: 'Điện ảnh 35mm', snippet: 'cinematic 35mm film look, shallow depth of field, golden hour lighting' },
+  { label: 'Flycam', snippet: 'smooth aerial drone tracking shot sweeping across the landscape' },
+  { label: 'Slow Motion', snippet: 'ultra-smooth slow motion, crisp atmospheric details' },
+  { label: 'Neon đêm', snippet: 'cyberpunk neon reflections on wet streets at night, moody volumetric fog' },
+  { label: 'Hội thoại', snippet: 'the character turns toward the camera and says: "Welcome to the future."' },
+];
 
 function loadSavedConfig(): MuseApiConfig {
   try {
@@ -60,7 +70,8 @@ export function App() {
   const [config, setConfig] = useState<MuseApiConfig>(loadSavedConfig);
   const [settingsOpen, setSettingsOpen] = useState(false);
 
-  const [generationMode, setGenerationMode] = useState<GenerationMode>('batch');
+  const [generationMode, setGenerationMode] = useState<GenerationMode>('text');
+  const [textBatchByLine, setTextBatchByLine] = useState<boolean>(false);
   const [concurrency, setConcurrency] = useState<number>(3);
   const [viewMode, setViewMode] = useState<'stage' | 'grid'>('stage');
 
@@ -495,6 +506,120 @@ export function App() {
     }
   };
 
+  /**
+   * Pure Text-to-Video generation (supports 1 prompt or multi-threaded 1 line = 1 video).
+   */
+  const runTextGeneration = async () => {
+    const rawPrompt = prompt.trim();
+    if (!rawPrompt) {
+      setErrorBanner('Vui lòng nhập prompt mô tả video.');
+      promptRef.current?.focus();
+      return;
+    }
+
+    const promptList = textBatchByLine
+      ? rawPrompt
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter(Boolean)
+      : [rawPrompt];
+
+    if (promptList.length === 0) {
+      setErrorBanner('Vui lòng nhập ít nhất 1 dòng prompt.');
+      return;
+    }
+
+    setSubmitting(true);
+    setViewMode(promptList.length > 1 ? 'grid' : 'stage');
+
+    const batchId = promptList.length > 1 ? `textbatch_${Date.now().toString(36)}` : undefined;
+    const now = Date.now();
+
+    const placeholders: VideoJob[] = promptList.map((p, i) => ({
+      id: `local_txt_${now}_${i}`,
+      prompt: p,
+      model: config.model || DEFAULT_CONFIG.model,
+      duration,
+      ratio,
+      status: 'queued',
+      createdAt: now + i,
+      updatedAt: now + i,
+      referenceThumbnails: [],
+      sourceImageName: promptList.length > 1 ? `Prompt #${i + 1}` : undefined,
+      batchId,
+      isDemo: config.demoMode,
+    }));
+
+    setJobs((prev) => [...placeholders, ...prev]);
+    setSelectedJobId(placeholders[0].id);
+
+    const maxWorkers = Math.min(concurrency, promptList.length);
+    let cursor = 0;
+
+    const worker = async () => {
+      while (cursor < promptList.length) {
+        const idx = cursor++;
+        const itemPrompt = promptList[idx];
+        const tempId = placeholders[idx].id;
+
+        try {
+          const created = await createVideoGeneration(
+            {
+              model: config.model || DEFAULT_CONFIG.model,
+              prompt: itemPrompt,
+              duration,
+              ratio,
+              referenceImages: [],
+            },
+            config
+          );
+
+          setJobs((prev) =>
+            prev.map((j) =>
+              j.id === tempId
+                ? {
+                    ...j,
+                    id: created.id,
+                    status: created.status,
+                    videoUrl: created.videoUrl,
+                    statusPath: created.statusPath,
+                    rawResponse: created.raw,
+                    updatedAt: Date.now(),
+                  }
+                : j
+            )
+          );
+          if (idx === 0) {
+            setSelectedJobId(created.id);
+          }
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          if (promptList.length === 1) {
+            setErrorBanner(message);
+          }
+          setJobs((prev) =>
+            prev.map((j) =>
+              j.id === tempId
+                ? {
+                    ...j,
+                    status: 'failed',
+                    error: message,
+                    updatedAt: Date.now(),
+                  }
+                : j
+            )
+          );
+        }
+      }
+    };
+
+    try {
+      await Promise.all(Array.from({ length: maxWorkers }, () => worker()));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
   const handleGenerate = async (e?: React.FormEvent) => {
     e?.preventDefault();
     setErrorBanner(null);
@@ -505,7 +630,9 @@ export function App() {
       return;
     }
 
-    if (generationMode === 'batch') {
+    if (generationMode === 'text') {
+      await runTextGeneration();
+    } else if (generationMode === 'batch') {
       await runBatchGeneration();
     } else {
       await runSingleGeneration();
@@ -632,47 +759,183 @@ export function App() {
             onSubmit={handleGenerate}
             className="led-card w-full lg:w-[430px] shrink-0 rounded-3xl p-6 space-y-5"
           >
-            {/* Mode Switcher: Batch vs Single */}
-            <div className="grid grid-cols-2 gap-1.5 rounded-2xl border border-white/12 bg-white/[0.04] p-1">
+            {/* Mode Switcher: Text-to-Video | Batch Images | Single Multi-Ref */}
+            <div className="grid grid-cols-3 gap-1 rounded-2xl border border-white/12 bg-white/[0.04] p-1">
+              <button
+                type="button"
+                onClick={() => setGenerationMode('text')}
+                className={`inline-flex items-center justify-center gap-1.5 rounded-xl py-2 px-1 text-[11px] font-semibold transition-all cursor-pointer ${
+                  generationMode === 'text'
+                    ? 'bg-white text-slate-950 shadow-[0_0_16px_rgba(56,189,248,0.55)]'
+                    : 'text-slate-300 hover:text-white'
+                }`}
+              >
+                <Type className="h-3.5 w-3.5 shrink-0" />
+                <span>Từ Prompt</span>
+              </button>
               <button
                 type="button"
                 onClick={() => setGenerationMode('batch')}
-                className={`inline-flex items-center justify-center gap-1.5 rounded-xl py-2 text-xs font-semibold transition-all cursor-pointer ${
+                className={`inline-flex items-center justify-center gap-1.5 rounded-xl py-2 px-1 text-[11px] font-semibold transition-all cursor-pointer ${
                   generationMode === 'batch'
                     ? 'bg-white text-slate-950 shadow-[0_0_16px_rgba(56,189,248,0.55)]'
                     : 'text-slate-300 hover:text-white'
                 }`}
               >
-                <Layers className="h-3.5 w-3.5" />
-                Đa luồng (1 ảnh = 1 video)
+                <Layers className="h-3.5 w-3.5 shrink-0" />
+                <span>Đa luồng ảnh</span>
               </button>
               <button
                 type="button"
                 onClick={() => setGenerationMode('single')}
-                className={`inline-flex items-center justify-center gap-1.5 rounded-xl py-2 text-xs font-semibold transition-all cursor-pointer ${
+                className={`inline-flex items-center justify-center gap-1.5 rounded-xl py-2 px-1 text-[11px] font-semibold transition-all cursor-pointer ${
                   generationMode === 'single'
                     ? 'bg-white text-slate-950 shadow-[0_0_16px_rgba(56,189,248,0.55)]'
                     : 'text-slate-300 hover:text-white'
                 }`}
               >
-                <Film className="h-3.5 w-3.5" />
-                1 Video (Gộp ảnh)
+                <Film className="h-3.5 w-3.5 shrink-0" />
+                <span>Gộp ảnh</span>
               </button>
             </div>
 
-            {/* Reference Images */}
-            <ImageUploader
-              mode={generationMode}
-              images={images}
-              onAddFiles={handleAddFiles}
-              onAddUrl={handleAddUrl}
-              onRemove={handleRemoveImage}
-              onInsertTag={handleInsertTag}
-              onUpdateCustomPrompt={handleUpdateCustomPrompt}
-            />
+            {/* Reference Images (Hidden in pure Text-to-Video mode) */}
+            {generationMode !== 'text' && (
+              <>
+                <ImageUploader
+                  mode={generationMode}
+                  images={images}
+                  onAddFiles={handleAddFiles}
+                  onAddUrl={handleAddUrl}
+                  onRemove={handleRemoveImage}
+                  onInsertTag={handleInsertTag}
+                  onUpdateCustomPrompt={handleUpdateCustomPrompt}
+                />
 
-            {/* Concurrency control in Batch Mode */}
-            {generationMode === 'batch' && (
+                {/* Previous Video Link (Single mode) */}
+                {generationMode === 'single' && previousVideoId && (
+                  <div className="flex items-center justify-between gap-2 rounded-2xl border border-sky-400/35 bg-sky-500/10 px-3.5 py-2.5 shadow-[0_0_18px_rgba(56,189,248,0.18)]">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <Link2 className="h-3.5 w-3.5 text-sky-300 shrink-0" />
+                      <span className="truncate font-mono text-[11px] text-sky-100">
+                        Nối tiếp: {previousVideoId}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setPreviousVideoId('')}
+                      className="text-sky-200 hover:text-white cursor-pointer"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                )}
+
+                <div className="h-px bg-gradient-to-r from-transparent via-white/15 to-transparent" />
+              </>
+            )}
+
+            {/* Prompt */}
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between">
+                <label
+                  htmlFor="prompt-input"
+                  className="text-[11px] font-semibold uppercase tracking-[0.1em] text-slate-300"
+                >
+                  {generationMode === 'text'
+                    ? textBatchByLine
+                      ? 'Danh sách Prompt (mỗi dòng = 1 video)'
+                      : 'Prompt tạo video (Text-to-Video)'
+                    : generationMode === 'batch'
+                    ? 'Prompt chung cho các ảnh'
+                    : 'Prompt'}
+                </label>
+                {generationMode === 'single' && images.length > 0 && (
+                  <div className="flex items-center gap-1 overflow-x-auto max-w-[240px]">
+                    {images.map((img, i) => (
+                      <button
+                        key={img.id}
+                        type="button"
+                        onClick={() => handleInsertTag(`@Image${i + 1}`)}
+                        className="rounded-md border border-sky-400/35 bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-mono text-sky-200 hover:bg-sky-400 hover:text-slate-950 transition-colors cursor-pointer shrink-0"
+                      >
+                        +@Image{i + 1}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <textarea
+                id="prompt-input"
+                ref={promptRef}
+                rows={generationMode === 'text' ? 6 : 4}
+                value={prompt}
+                onChange={(e) => setPrompt(e.target.value)}
+                onKeyDown={(e) => {
+                  if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                    handleGenerate();
+                  }
+                }}
+                placeholder={
+                  generationMode === 'text'
+                    ? textBatchByLine
+                      ? 'Dòng 1: Cảnh bình minh trên đỉnh núi tuyết...\nDòng 2: Chú mèo phi hành gia trôi trong vũ trụ...\n(Mỗi dòng sẽ tự chạy thành 1 luồng video riêng)'
+                      : 'Mô tả chi tiết bối cảnh, nhân vật, góc máy, ánh sáng và lời thoại trong dấu ngoặc kép "..."'
+                    : generationMode === 'batch'
+                    ? 'Mô tả chuyển động chung áp dụng cho tất cả ảnh (những ảnh có prompt riêng sẽ ưu tiên prompt riêng)...'
+                    : 'Mô tả chuyển động, ánh sáng và lời thoại trong dấu ngoặc kép "..."'
+                }
+                className="w-full resize-none rounded-2xl border border-white/15 bg-white/[0.05] px-4 py-3.5 text-[13.5px] leading-relaxed text-white placeholder:text-slate-400 focus:border-sky-400/70 focus:bg-white/[0.08] focus:shadow-[0_0_24px_rgba(56,189,248,0.2)] focus:outline-none transition-all"
+              />
+
+              {/* Quick Style Chips for Text-to-Video */}
+              {generationMode === 'text' && (
+                <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                  {TEXT_STYLE_CHIPS.map((chip) => (
+                    <button
+                      key={chip.label}
+                      type="button"
+                      onClick={() => handleInsertTag(chip.snippet)}
+                      className="inline-flex items-center gap-1 rounded-full border border-white/12 bg-white/[0.04] px-2.5 py-1 text-[11px] text-slate-300 hover:border-sky-400/50 hover:bg-sky-400/15 hover:text-white transition-all cursor-pointer"
+                    >
+                      <Wand2 className="h-2.5 w-2.5 text-sky-300" />
+                      {chip.label}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Text-to-Video multi-line batch toggle */}
+            {generationMode === 'text' && (
+              <div className="flex items-center justify-between rounded-2xl border border-white/10 bg-white/[0.03] px-3.5 py-2.5">
+                <div>
+                  <p className="text-xs font-medium text-slate-200">Đa luồng theo từng dòng</p>
+                  <p className="text-[10px] text-slate-400">Mỗi dòng prompt tạo thành 1 video riêng</p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={textBatchByLine}
+                  onClick={() => setTextBatchByLine((v) => !v)}
+                  className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full transition-all ${
+                    textBatchByLine
+                      ? 'bg-sky-400 shadow-[0_0_12px_rgba(56,189,248,0.8)]'
+                      : 'bg-white/20'
+                  }`}
+                >
+                  <span
+                    className={`pointer-events-none mt-0.5 inline-block h-4 w-4 transform rounded-full bg-white transition ${
+                      textBatchByLine ? 'translate-x-[18px]' : 'translate-x-0.5'
+                    }`}
+                  />
+                </button>
+              </div>
+            )}
+
+            {/* Concurrency control in Batch Image or Multi-line Text Mode */}
+            {(generationMode === 'batch' || (generationMode === 'text' && textBatchByLine)) && (
               <div className="flex items-center justify-between rounded-2xl border border-white/10 bg-white/[0.03] px-3.5 py-2.5">
                 <span className="text-[11px] font-medium text-slate-300">Số luồng song song</span>
                 <div className="flex items-center gap-1">
@@ -698,72 +961,6 @@ export function App() {
                 </div>
               </div>
             )}
-
-            {/* Previous Video Link (Single mode) */}
-            {generationMode === 'single' && previousVideoId && (
-              <div className="flex items-center justify-between gap-2 rounded-2xl border border-sky-400/35 bg-sky-500/10 px-3.5 py-2.5 shadow-[0_0_18px_rgba(56,189,248,0.18)]">
-                <div className="flex items-center gap-2 min-w-0">
-                  <Link2 className="h-3.5 w-3.5 text-sky-300 shrink-0" />
-                  <span className="truncate font-mono text-[11px] text-sky-100">
-                    Nối tiếp: {previousVideoId}
-                  </span>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setPreviousVideoId('')}
-                  className="text-sky-200 hover:text-white cursor-pointer"
-                >
-                  <X className="h-3.5 w-3.5" />
-                </button>
-              </div>
-            )}
-
-            <div className="h-px bg-gradient-to-r from-transparent via-white/15 to-transparent" />
-
-            {/* Prompt */}
-            <div className="space-y-2.5">
-              <div className="flex items-center justify-between">
-                <label
-                  htmlFor="prompt-input"
-                  className="text-[11px] font-semibold uppercase tracking-[0.1em] text-slate-300"
-                >
-                  {generationMode === 'batch' ? 'Prompt chung cho các ảnh' : 'Prompt'}
-                </label>
-                {generationMode === 'single' && images.length > 0 && (
-                  <div className="flex items-center gap-1 overflow-x-auto max-w-[240px]">
-                    {images.map((img, i) => (
-                      <button
-                        key={img.id}
-                        type="button"
-                        onClick={() => handleInsertTag(`@Image${i + 1}`)}
-                        className="rounded-md border border-sky-400/35 bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-mono text-sky-200 hover:bg-sky-400 hover:text-slate-950 transition-colors cursor-pointer shrink-0"
-                      >
-                        +@Image{i + 1}
-                      </button>
-                    ))}
-                  </div>
-                )}
-              </div>
-
-              <textarea
-                id="prompt-input"
-                ref={promptRef}
-                rows={4}
-                value={prompt}
-                onChange={(e) => setPrompt(e.target.value)}
-                onKeyDown={(e) => {
-                  if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
-                    handleGenerate();
-                  }
-                }}
-                placeholder={
-                  generationMode === 'batch'
-                    ? 'Mô tả chuyển động chung áp dụng cho tất cả ảnh (những ảnh có prompt riêng sẽ ưu tiên prompt riêng)...'
-                    : 'Mô tả chuyển động, ánh sáng và lời thoại trong dấu ngoặc kép "..."'
-                }
-                className="w-full resize-none rounded-2xl border border-white/15 bg-white/[0.05] px-4 py-3.5 text-[13.5px] leading-relaxed text-white placeholder:text-slate-400 focus:border-sky-400/70 focus:bg-white/[0.08] focus:shadow-[0_0_24px_rgba(56,189,248,0.2)] focus:outline-none transition-all"
-              />
-            </div>
 
             {/* Aspect Ratio */}
             <div className="space-y-2.5">
@@ -828,6 +1025,22 @@ export function App() {
                 <>
                   <Loader2 className="h-4 w-4 animate-spin" />
                   Đang khởi chạy đa luồng...
+                </>
+              ) : generationMode === 'text' ? (
+                <>
+                  <Sparkles className="h-4 w-4" />
+                  <span>
+                    {textBatchByLine
+                      ? `Tạo ${Math.max(
+                          1,
+                          prompt
+                            .split(/\r?\n/)
+                            .map((l) => l.trim())
+                            .filter(Boolean).length
+                        )} Video từ Prompt`
+                      : 'Tạo Video từ Prompt'}
+                  </span>
+                  <ArrowUpRight className="h-4 w-4 transition-transform group-hover:translate-x-0.5 group-hover:-translate-y-0.5" />
                 </>
               ) : generationMode === 'batch' ? (
                 <>

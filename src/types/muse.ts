@@ -2,7 +2,7 @@ export type AspectRatio = '16:9' | '9:16' | '4:3' | '3:4' | '1:1' | '21:9';
 
 export type VideoProtocol = 'auto' | 'openai_videos' | 'generations' | 'chat_proxy';
 
-export type GenerationMode = 'single' | 'batch';
+export type GenerationMode = 'text' | 'batch' | 'single';
 
 export interface MuseApiConfig {
   apiKey: string;
